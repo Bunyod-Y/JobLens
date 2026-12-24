@@ -1,0 +1,23 @@
+{
+  "dictionary_version": 1,
+  "seeded_utc": "2026-12-24T00:00:00Z",
+  "notes": "Aliases are CLASSIFICATION aliases (applied to titles received from the source) unless is_search_term=true. Only is_search_term aliases are ever sent as API search queries - the initial live pilot is restricted to the approved 'Data Engineer' search term. Overly broad titles (e.g. 'Engineer', 'Developer') are deliberately excluded. Ambiguous entries are flagged in per-alias notes.",
+  "roles": [
+    {
+      "role_id": "data_engineer",
+      "canonical_role_name": "Data Engineer",
+      "aliases": [
+        {"alias": "Data Engineer", "match_type": "EXACT", "matching_priority": 100, "is_search_term": true, "note": "The only approved pilot search term."},
+        {"alias": "Junior Data Engineer", "match_type": "EXACT", "matching_priority": 90, "is_search_term": false},
+        {"alias": "Senior Data Engineer", "match_type": "EXACT", "matching_priority": 90, "is_search_term": false},
+        {"alias": "Lead Data Engineer", "match_type": "EXACT", "matching_priority": 90, "is_search_term": false},
+        {"alias": "Principal Data Engineer", "match_type": "EXACT", "matching_priority": 90, "is_search_term": false},
+        {"alias": "Cloud Data Engineer", "match_type": "EXACT", "matching_priority": 80, "is_search_term": false, "note": "Ambiguous: could be AWS/Azure/GCP-centric; classified as data_engineer but never sent as a search term."},
+        {"alias": "Azure Data Engineer", "match_type": "EXACT", "matching_priority": 80, "is_search_term": false},
+        {"alias": "AWS Data Engineer", "match_type": "EXACT", "matching_priority": 80, "is_search_term": false},
+        {"alias": "Data Platform Engineer", "match_type": "EXACT", "matching_priority": 70, "is_search_term": false, "note": "Ambiguous: adjacent to platform/infrastructure engineering; accepted for MVP classification, revisit in dictionary v2."},
+        {"alias": "Big Data Engineer", "match_type": "EXACT", "matching_priority": 60, "is_search_term": false, "note": "Ambiguous legacy title; frequently equivalent to data_engineer but occasionally data-scientist-adjacent; lowest priority so more specific titles win."}
+      ]
+    }
+  ]
+}
