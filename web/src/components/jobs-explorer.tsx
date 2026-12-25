@@ -36,7 +36,18 @@ function updateUrl(state: SearchState) {
   }
 }
 
+const desktopFilters = "(width > 640px)";
+
+function subscribeToLayout(onChange: () => void) {
+  const media = window.matchMedia(desktopFilters);
+  media.addEventListener("change", onChange);
+  return () => media.removeEventListener("change", onChange);
+}
+
 function FilterPanel({ state, snapshot }: { state: SearchState; snapshot?: Snapshot }) {
+  const wide = useSyncExternalStore(subscribeToLayout, () => window.matchMedia(desktopFilters).matches, () => false);
+  const activeCount = facetKeys.reduce((count, key) => count + state[key].length, state.q ? 1 : 0);
+
   function changeFilter(key: FacetKey, id: string, checked: boolean) {
     const selected = state[key].filter((value) => value !== id);
     if (checked) selected.push(id);
@@ -45,8 +56,8 @@ function FilterPanel({ state, snapshot }: { state: SearchState; snapshot?: Snaps
 
   return (
     <aside className="filter-panel" aria-label="Search filters">
-      <details open>
-        <summary>Filters</summary>
+      <details open={wide}>
+        <summary>Filters{activeCount > 0 && ` (${activeCount})`}</summary>
         <div className="filter-content">
           <form className="keyword-form" key={state.q} onSubmit={(event) => {
             event.preventDefault();
