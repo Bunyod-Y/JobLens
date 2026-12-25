@@ -1,5 +1,6 @@
 "use client";
 
+import { BriefcaseBusiness, ChevronDown, MapPin, Search } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import type { FormEvent } from "react";
 import { pilotOptions } from "@/lib/pilot";
@@ -16,8 +17,10 @@ export function HeroSearchForm({ state, onSubmit }: { state: SearchState; onSubm
         const chosen = state[key];
         const selected = chosen.join(",");
         const selectId = `hero-${key}`;
+        const Icon = key === "role" ? BriefcaseBusiness : MapPin;
         return (
           <div className="hero-field" key={key}>
+            <Icon aria-hidden="true" size={22} />
             <label htmlFor={selectId}>{key === "role" ? "Role" : "Country"}</label>
             <select id={selectId} name={key} defaultValue={selected}>
               <option value="">{key === "role" ? "Any role" : "Any country"}</option>
@@ -26,10 +29,13 @@ export function HeroSearchForm({ state, onSubmit }: { state: SearchState; onSubm
                 <option value={selected}>{chosen.map((id) => choiceLabel(key, id)).join(", ")}</option>
               )}
             </select>
+            <ChevronDown aria-hidden="true" size={18} />
           </div>
         );
       })}
-      <button type="submit" className="button button-primary">Explore jobs <span aria-hidden="true">→</span></button>
+      <button type="submit" className="button button-primary">
+        <Search aria-hidden="true" size={20} /> Explore jobs
+      </button>
     </form>
   );
 }
