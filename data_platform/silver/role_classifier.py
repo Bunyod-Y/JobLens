@@ -42,13 +42,15 @@ _ALIAS_SCHEMA = StructType([
 ])
 
 
-def load_alias_dictionary(dictionary_version: int = None) -> DataFrame:
-    """Enabled, effective role aliases as a small broadcastable DataFrame.
+def load_alias_dictionary(dictionary_version: int = None,
+                          reference_time=None) -> DataFrame:
+    """Enabled role aliases effective at reference_time as a broadcastable DF.
 
     Each alias gets a precomputed word-boundary CONTAINS pattern (Python-side
     regex escaping -> deterministic SQL literal; never evaluated ad hoc).
     """
-    rows = md.get_active_role_aliases(dictionary_version)
+    rows = md.get_active_role_aliases(
+        dictionary_version, reference_time=reference_time)
     data = []
     for r in rows:
         norm = (r["normalized_alias"] or str(r["alias"]).strip()).lower()
@@ -58,14 +60,17 @@ def load_alias_dictionary(dictionary_version: int = None) -> DataFrame:
     return _spark().createDataFrame(data, schema=_ALIAS_SCHEMA)
 
 
-def classify_roles(std_events_df: DataFrame, dictionary_version: int = None) -> DataFrame:
+def classify_roles(std_events_df: DataFrame, dictionary_version: int = None,
+                   reference_time=None) -> DataFrame:
     """Attach role_id + matched_role_alias to every standardized Bronze version.
 
     Left join semantics: a version whose normalized_title matches no alias
     keeps role_id NULL (OUT_OF_SCOPE downstream) - it is still fully parsed,
-    standardized and versioned, only excluded from Gold.
+    standardized and versioned, only excluded from Gold. The same reference_time
+    used to resolve dictionary_version is applied to alias effective dates.
     """
-    aliases = load_alias_dictionary(dictionary_version)
+    aliases = load_alias_dictionary(
+        dictionary_version, reference_time=reference_time)
     events = std_events_df.select(
         "posting_key", "run_id", "payload_hash", "normalized_title")
     events.createOrReplaceTempView("jl_role_events")

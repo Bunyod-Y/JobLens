@@ -33,17 +33,22 @@ Recovery = re-running `run_ingestion` with the SAME `run_id` in `run_mode="RECOV
 2. Completed SUCCESS attempts are NOT re-executed, re-reserved or re-charged;
    their records are RE-DERIVED from the deterministic adapter to rebuild the
    in-memory batch (see §4 for the honest limit of this stand-in).
-3. All writers are idempotent keyed MERGEs: Bronze versions deduplicate on
-   `(run_id, payload_hash)`; observations on `(run_id, posting_key)`;
-   DQ results on `quality_result_id`; checkpoint replay of the same window
-   is a no-op. Nothing is duplicated, nothing is double-charged.
-4. Observation statuses are RE-DERIVED from durable Bronze (a posting whose
-   exact `(run, hash)` version exists is NEW/CHANGED, never UNCHANGED) - a
-   persisted NEW can never be regressed to UNCHANGED on recovery (REC-02).
-5. F04 additionally supports targeted helper reconciliation without a full
-   replay: `hash_reconciliation.reconcile_run(run_id)` applies the writer's
-   recency guard (an older run can never rewind newer helper state) - Scenario
-   H / REC-01.
+3. Reuse the stored `started_at` for the ingestion window, versions and
+   observations. Missing timestamps stop recovery. A checkpoint already
+   covering this window is left intact.
+4. Compare winners with the greatest strictly earlier
+   `(ingested_at, observation_order, run_id)` for their posting. An older
+   UNCHANGED run replayed after a change must create zero versions.
+   Validate the observation against its own persisted version or that
+   predecessor, independently of the current helper.
+5. Verify pre-Bronze rejection evidence before continuing. The existing
+   quarantine table stores one rejection per run, hash and source position
+   with a null Bronze reference. Replay preserves prior resolution state.
+   Evidence failure leaves the run RUNNING so it can be recovered.
+6. Targeted recovery selects the latest durable version for each affected
+   key across all runs. F04 also supports a standalone
+   `hash_reconciliation.reconcile_run(run_id)` for keys persisted by that
+   run. The helper cannot move backwards during recovery.
 
 ## 3. Budget reconciliation policy (fail-safe direction)
 
@@ -85,7 +90,7 @@ step per request and was not needed to demonstrate the recovery contracts.
 
 * CANNOT lose: Bronze versions (idempotent MERGE), helper state (rebuildable
   from Bronze - `rebuild_latest_hash` is the full-recovery path), observations
-  (insert-only, re-recordable), checkpoints (monotonic, replay no-op), manifest
+  (keyed, re-recordable), checkpoints (monotonic, replay no-op), manifest
   rows (append-only audit).
 * CAN need re-execution (new charge): the request whose outcome was uncertain
   at the crash point (F02, F08) - the effective-once state stays correct

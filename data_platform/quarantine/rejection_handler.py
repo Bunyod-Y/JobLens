@@ -26,9 +26,9 @@ Resolution: when a later valid version of the same posting is accepted into
 Silver, resolve_posting flips its UNRESOLVED rows to RESOLVED (resolved_at set).
 
 NEVER-FABRICATION RULE: Phase 4 excludes identity-less records from Bronze
-(they are BR-DQ-02 evidence only). Silver quarantines only Bronze-PERSISTED
-versions; bronze_reference therefore always points at a real Bronze row, and
-no Bronze reference is ever fabricated for never-persisted records.
+(they are BR-DQ-02 evidence only). Silver quarantines Bronze-persisted
+versions. Pre-Bronze rejections share the table with a separate occurrence ID
+and a null Bronze reference.
 """
 
 from pyspark.sql import DataFrame, SparkSession
@@ -51,6 +51,13 @@ def _esc(v) -> str:
 
 def quarantine_table() -> str:
     return md.table("quarantine", "rejected_postings")
+
+
+def bronze_linked_rejections() -> DataFrame:
+    """Return the persisted-version rejections that participate in Silver."""
+    return _spark().sql(
+        f"SELECT rejection_id, run_id, bronze_payload_hash FROM {quarantine_table()} "
+        "WHERE bronze_reference IS NOT NULL")
 
 
 # Validation rule ids -> (reason, SQL predicate that FIRES the rule).
@@ -145,11 +152,11 @@ def resolve_posting(posting_key: str, resolved_at) -> int:
         f"UPDATE {t} SET resolution_status = 'RESOLVED', "
         f"  resolved_at = timestamp('{resolved_at}') "
         f"WHERE posting_key = '{_esc(posting_key)}' "
-        f"AND resolution_status = 'UNRESOLVED'")
+        f"AND resolution_status = 'UNRESOLVED' AND bronze_reference IS NOT NULL")
     return _spark().sql(
         f"SELECT COUNT(*) AS n FROM {t} "
         f"WHERE posting_key = '{_esc(posting_key)}' "
-        f"AND resolution_status = 'RESOLVED'").first()["n"]
+        f"AND resolution_status = 'RESOLVED' AND bronze_reference IS NOT NULL").first()["n"]
 
 
 def rejection_counts() -> dict:

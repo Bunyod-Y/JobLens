@@ -12,8 +12,7 @@ advancement; records missing source identity are counted as a WARNING
 result - never silently discarded. Results are recorded into
 metadata.data_quality_results (test env; the resolver routes writes).
 
-Verification style: every check reads DURABLE state only (tables, not in-memory
-run state) so results are independently replayable.
+Checks read durable state, including the original winner positions in DQ-06.
 """
 
 import json
@@ -21,10 +20,11 @@ from datetime import datetime, timezone
 
 from pyspark.sql import SparkSession
 
+from data_platform.bronze.timeline import expected_status, references
 from data_platform.shared import metadata_reader as md
 
 
-CRITICAL_CHECKS = ("BR-DQ-01", "BR-DQ-03", "BR-DQ-04", "BR-DQ-05", "BR-DQ-06",
+CRITICAL_CHECKS = ("BR-DQ-01", "BR-DQ-02", "BR-DQ-03", "BR-DQ-04", "BR-DQ-05", "BR-DQ-06",
                    "BR-DQ-07", "BR-DQ-08")
 
 
@@ -74,7 +74,7 @@ def _record(run_id, check_id, check_name, severity, status, table_name,
     _spark().sql(
         f"MERGE INTO {t} AS tgt USING jl_dq_src AS src "
         f"ON tgt.quality_result_id = src.quality_result_id "
-        f"WHEN MATCHED THEN UPDATE SET result_status = src.result_status, "
+        f"WHEN MATCHED THEN UPDATE SET result_status = src.result_status, severity = src.severity, "
         f"  expected_value = src.expected_value, actual_value = src.actual_value, "
         f"  failed_record_count = src.failed_record_count, checked_at = src.checked_at "
         f"WHEN NOT MATCHED THEN INSERT *"
@@ -97,32 +97,31 @@ def br_dq_01_envelope_populated(run_id: str):
 
 
 def br_dq_02_identity_usable(run_id: str, rejected_count: int):
-    """Every Bronze row has a usable source identity; missing-identity records
-    were counted (severity WARNING) with an explicit reprocessing strategy -
-    never silently discarded. Reprocessing strategy (Phase 4): records lacking
-    identity cannot participate in incremental processing; they are preserved
-    as DQ evidence here and will be routed to quarantine at Silver (Phase 5+).
-
-    Note: result_status stays within the Phase 3 enum (PASS/FAIL/SKIPPED/
-    ERROR - the valid_quality_result constraint enforces it); a rejected-record
-    warning is carried by SEVERITY, failed_record_count and the actual value,
-    not by the status (a persisted WARNING status would violate the constraint
-    and fail the whole DQ write)."""
-    n = _spark().sql(
-        f"SELECT COUNT(*) AS n FROM {_bronze()} WHERE run_id = '{_esc(run_id)}' "
-        f"AND (variant_get(payload, '$.id', 'string') IS NULL "
-        f"     OR variant_get(payload, '$.id', 'string') = '')").first()["n"]
-    if n > 0:
+    """Only verified pre-Bronze rejections are warnings. Invalid persisted IDs fail."""
+    n = _spark().sql(rf"""
+        SELECT COUNT(*) AS n FROM (
+            SELECT variant_get(payload, '$.id', 'variant') AS id
+            FROM {_bronze()} WHERE run_id = '{_esc(run_id)}'
+        ) ids
+        WHERE id IS NULL OR is_variant_null(id)
+           OR NOT (schema_of_variant(id) IN ('STRING', 'BIGINT')
+                   OR schema_of_variant(id) RLIKE r'^DECIMAL\([0-9]+,0\)$')
+           OR cast(id AS string) RLIKE r'(?U)^[\s\x1c-\x1f]*$'
+    """).first()["n"]
+    evidence = _spark().sql(f"""
+        SELECT count(*) AS n, count(DISTINCT rejection_id) AS ids
+        FROM {md.table('quarantine', 'rejected_postings')}
+        WHERE run_id = '{_esc(run_id)}' AND bronze_reference IS NULL
+          AND array_contains(failed_rule_ids, 'BR-DQ-02')
+    """).first()
+    if n or evidence.n != rejected_count or evidence.ids != rejected_count:
         return _record(run_id, "BR-DQ-02", "usable_source_identity", "CRITICAL", "FAIL",
-                       "adzuna_jobs", expected="0 Bronze rows without identity",
-                       actual=f"{n} rows", failed_count=n)
-    # Rejected (no-identity) source records are a WARNING by design, not a
-    # check failure: the check itself passes - every PERSISTED row has identity.
+                       "adzuna_jobs", expected=f"0 invalid IDs, {rejected_count} distinct rejects",
+                       actual=f"{n} invalid IDs, {evidence.ids} distinct of {evidence.n} rejects",
+                       failed_count=n + abs(evidence.ids - rejected_count) + evidence.n - evidence.ids)
     return _record(run_id, "BR-DQ-02", "usable_source_identity", "WARNING", "PASS",
-                   "adzuna_jobs",
-                   expected="0 rejected (no-identity) records",
-                   actual=f"{rejected_count} rejected; evidence hashes recorded; "
-                          "quarantine routing at Silver (Phase 5+)",
+                   "adzuna_jobs", expected="0 rejected records",
+                   actual=f"{rejected_count} rejected, verified in quarantine",
                    failed_count=rejected_count)
 
 
@@ -175,26 +174,19 @@ def br_dq_05_helper_references_bronze(run_id: str):
 
 
 def br_dq_06_observations_reference_durable(run_id: str):
-    """Every successful observation references a durable posting version:
-    NEW/CHANGED -> Bronze version of this run with the observed hash;
-    UNCHANGED -> helper latest hash equals the observed hash."""
-    bad_nc = _spark().sql(
-        f"SELECT COUNT(*) AS n FROM {_observations()} o "
-        f"LEFT JOIN {_bronze()} b ON b.run_id = o.run_id "
-        f"  AND b.payload_hash = o.observed_payload_hash "
-        f"WHERE o.run_id = '{_esc(run_id)}' AND o.observation_status IN ('NEW','CHANGED') "
-        f"AND b.run_id IS NULL").first()["n"]
-    bad_u = _spark().sql(
-        f"SELECT COUNT(*) AS n FROM {_observations()} o "
-        f"LEFT JOIN {_helper()} h ON h.posting_key = o.posting_key "
-        f"WHERE o.run_id = '{_esc(run_id)}' AND o.observation_status = 'UNCHANGED' "
-        f"AND (h.posting_key IS NULL OR h.latest_payload_hash <> o.observed_payload_hash) ") \
-        .first()["n"]
-    n = bad_nc + bad_u
+    """Recheck each event by key, time, status and hash, independent of today's helper."""
+    observations = _spark().sql(
+        f"SELECT posting_key, run_id, observed_at AS ingested_at, observation_status, "
+        f"observation_order, observed_payload_hash AS payload_hash FROM {_observations()} "
+        f"WHERE run_id = '{_esc(run_id)}'")
+    history = references(_spark(), observations)
+    n = (observations.join(history, "posting_key")
+         .filter((observations.observation_order < 0)
+                 | ~expected_status().eqNullSafe(observations.observation_status)).count())
     return _record(run_id, "BR-DQ-06", "observations_reference_durable", "CRITICAL",
-                  "PASS" if n == 0 else "FAIL", "posting_observations",
-                  expected="0 dangling observations", actual=f"{n} dangling",
-                  failed_count=n)
+                   "PASS" if n == 0 else "FAIL", "posting_observations",
+                   expected="0 invalid observations", actual=f"{n} invalid",
+                   failed_count=n)
 
 
 def br_dq_07_request_reconciliation(run_id: str, expected_records_received: int,

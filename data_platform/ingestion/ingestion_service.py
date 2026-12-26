@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 
 from pyspark.sql import SparkSession
 
-from data_platform.bronze import bronze_writer as bw
+from data_platform.bronze import bronze_writer as bw, hash_reconciliation
 from data_platform.bronze.change_detection import extract_batch, build_incoming_df, \
     resolve_conflicts, classify
 from data_platform.ingestion import request_audit as audit
@@ -148,7 +148,8 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
                 "manifest_rows_for_run": len(audit.attempts_for_run(run_id))}
 
     recovery = None
-    if run["status"] == "RUNNING":
+    recovering = run["status"] == "RUNNING"
+    if recovering:
         # A previous execution crashed mid-run: reconcile stale state first.
         recovery = request_budget.reconcile_run(run_id, source_id, budget_identity)
 
@@ -167,7 +168,9 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
     if run["status"] == "CREATED":
         rm.update_run_status(run_id, "RUNNING")
     run_row = md.get_pipeline_run(run_id)
-    ingested_at = run_row["started_at"] if run_row["started_at"] else _now()
+    ingested_at = run_row["started_at"]
+    if ingested_at is None:
+        raise ValueError("Missing logical run timestamp; refusing to invent a new window")
     window_end = ingested_at
     window_start = ingested_at - timedelta(days=lookback_days)
 
@@ -269,26 +272,39 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
     _inject("F03", injection, {"run_id": run_id, "last_durable": "attempts_completed"})
 
     # ---- 6. Change detection ----
+    winners = None
     if collected_eligible:
         incoming = build_incoming_df(collected_eligible)
         winners, conflicts = resolve_conflicts(incoming)
-        classified = classify(winners, bw.helper_table())
+        if recovering:
+            bw.verify_replay_observations(winners, run_id)
+        as_of = {"run_id": run_id, "ingested_at": ingested_at} if recovering else {}
+        classified = classify(winners, bw.helper_table(), **as_of)
         conflict_count = conflicts.count()
     else:
         classified = None
         conflict_count = 0
 
     # ---- 7. Persist (idempotent; replays no-op) ----
+    # Write and verify evidence first, including batches with no usable identity.
+    # Exceptions leave the run recoverable (RUNNING) and never reach the checkpoint.
+    bw.persist_rejections(collected_rejected, run_id, source_id, ingested_at)
     bronze_result = (bw.persist_bronze_versions(classified, run_id, source_id, ingested_at)
                      if classified is not None
                      else {"attempted": 0, "inserted": 0, "present_for_run": 0})
     _inject("F04", injection, {"run_id": run_id, "last_durable": "bronze_persisted",
                                "bronze_result": bronze_result})
-    helper_result = (bw.update_latest_hash(classified, run_id, source_id, ingested_at)
-                     if classified is not None else {"fed": 0, "current_for_run": 0})
+    if classified is None:
+        helper_result = {"fed": 0, "current_for_run": 0}
+    elif recovering:
+        # A missing helper may already have a newer authoritative winner.
+        rec = hash_reconciliation.reconcile_run(run_id, winners)
+        helper_result = {"fed": winners.count(), "current_for_run": rec["run_versions_reconciled"]}
+    else:
+        helper_result = bw.update_latest_hash(classified, run_id, source_id, ingested_at)
     _inject("F05", injection, {"run_id": run_id, "last_durable": "helper_updated",
                                "helper_result": helper_result})
-    obs_result = (bw.record_observations(classified, run_id, source_id, ingested_at)
+    obs_result = (bw.record_observations(winners, run_id, source_id, ingested_at)
                   if classified is not None else {"observed": 0, "recorded": 0})
     _inject("F06", injection, {"run_id": run_id, "last_durable": "observations_recorded",
                                "obs_result": obs_result})
@@ -316,15 +332,22 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
         records_retrieved=order_cursor, all_requests_succeeded=all_succeeded)
 
     records_seen = (counts["NEW"] + counts["CHANGED"] + counts["UNCHANGED"])
+    if not (obs_result["recorded"] == records_seen == obs_result["observed"]):
+        raise RuntimeError("Bronze observation counts did not reconcile")
     pre = cm.can_advance_checkpoint(
         coverage=coverage,
         bronze_persisted=True,
-        observations_recorded=(obs_result["recorded"] == records_seen),
+        observations_recorded=True,
         no_critical_dq_failure=not dq["critical_failures"],
         audit_available=True,
         no_unresolved_conflicts=True)  # conflicts are resolved deterministically
     checkpoint_result = {"advanced": False, "reason": pre["blocking_reasons"] or "ok"}
-    if pre["can_advance"]:
+    current = md.get_checkpoint(source_id, country, role_id) if recovering and pre["can_advance"] else None
+    if (current is not None and current["last_complete_window_end"] is not None
+            and window_end <= current["last_complete_window_end"]
+            and current["last_successful_run_id"] != run_id):
+        checkpoint_result = {"advanced": False, "reason": "already covered by a later run"}
+    elif pre["can_advance"]:
         checkpoint_result = cm.advance_checkpoint(
             scope_id, run_id, window_start, window_end,
             overlap_seconds=int(config.get("overlap_seconds", 0)), preconditions=pre)

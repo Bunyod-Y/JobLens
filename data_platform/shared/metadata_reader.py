@@ -66,6 +66,99 @@ def _single_row(df: DataFrame, what: str):
     return rows[0]
 
 
+_DICTIONARY_TABLES = ("role_aliases", "skill_dictionary")
+
+
+def _normalize_reference_time(reference_time) -> datetime:
+    """Normalize an explicit UTC reference time for deterministic dictionary reads.
+
+    Aware datetimes are converted to UTC and stripped; naive datetimes follow the
+    persisted-timestamp convention and are treated as UTC. None means now UTC.
+    ISO-8601 strings are accepted so run configuration can carry an explicit time.
+    """
+    if reference_time is None:
+        return datetime.now(timezone.utc).replace(tzinfo=None)
+    if isinstance(reference_time, str):
+        text = reference_time.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            reference_time = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise MetadataConfigurationError(
+                f"invalid dictionary reference_time {reference_time!r}") from exc
+    if not isinstance(reference_time, datetime):
+        raise MetadataConfigurationError(
+            f"invalid dictionary reference_time {reference_time!r}: expected datetime or ISO-8601")
+    return _naive(reference_time)
+
+
+def _utc_text(dt: datetime) -> str:
+    return _naive(dt).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+def _epoch_micros(dt: datetime) -> int:
+    """Exact UTC epoch microseconds for a naive-UTC datetime (no float math)."""
+    utc = _naive(dt)
+    delta = utc - datetime(1970, 1, 1)
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _effective_alias_predicate(reference_time: datetime) -> str:
+    """SQL predicate: enabled and active at the explicit UTC reference time.
+
+    Uses a half-open interval [effective_from, effective_to), matching the
+    permission evaluator. The instant is an absolute UTC epoch-microsecond
+    value, so results never depend on the Spark session clock or timezone.
+    """
+    ref = f"timestamp_micros({_epoch_micros(reference_time)})"
+    return (f"is_enabled = true AND effective_from <= {ref} "
+            f"AND (effective_to IS NULL OR effective_to > {ref})")
+
+
+def _dictionary_version_arg(dictionary_version) -> int:
+    if isinstance(dictionary_version, bool):
+        raise MetadataConfigurationError("dictionary_version must be a positive integer")
+    try:
+        value = int(dictionary_version)
+    except (TypeError, ValueError) as exc:
+        raise MetadataConfigurationError(
+            f"dictionary_version must be a positive integer, got {dictionary_version!r}") from exc
+    if value <= 0 or (isinstance(dictionary_version, float)
+                      and not dictionary_version.is_integer()):
+        raise MetadataConfigurationError(
+            f"dictionary_version must be a positive integer, got {dictionary_version!r}")
+    return value
+
+
+def _resolve_dictionary_version(dictionary: str, reference_time: datetime,
+                                dictionary_version=None) -> int:
+    if dictionary not in _DICTIONARY_TABLES:
+        raise MetadataConfigurationError(f"unknown dictionary table {dictionary!r}")
+    t = table("metadata", dictionary)
+    eff = _effective_alias_predicate(reference_time)
+    when = _utc_text(reference_time)
+    if dictionary_version is not None:
+        version = _dictionary_version_arg(dictionary_version)
+        present = _spark().sql(
+            f"SELECT dictionary_version FROM {t} "
+            f"WHERE dictionary_version = {version} AND {eff} LIMIT 1"
+        ).first()
+        if present is None:
+            raise MetadataConfigurationError(
+                f"Missing configuration: {dictionary} version {version} "
+                f"is not effective at {when} UTC")
+        return version
+    row = _spark().sql(
+        f"SELECT MAX(dictionary_version) AS v FROM {t} WHERE {eff}"
+    ).first()
+    if row is None or row["v"] is None:
+        raise MetadataConfigurationError(
+            f"Missing configuration: no enabled {dictionary} dictionary "
+            f"version is effective at {when} UTC")
+    return int(row["v"])
+
+
 # ---------------------------------------------------------------------------
 # Configuration readers (bounded lookups)
 # ---------------------------------------------------------------------------
@@ -88,42 +181,83 @@ def get_country_config(source_id: str, country_code: str):
     return _single_row(df, f"country_config for {source_id}/{country_code}")
 
 
-def get_active_role_aliases(dictionary_version: int = None):
-    """Enabled, currently effective role aliases (bounded by dictionary size).
+def get_active_role_aliases(dictionary_version: int = None,
+                            reference_time: datetime = None):
+    """Enabled role aliases effective at an explicit UTC reference time.
 
-    Pass dictionary_version=None for the latest version - resolved via MAX().
-    Returns a list of Rows (small, bounded by design of the dictionary).
+    dictionary_version=None resolves the latest version having an enabled row
+    effective at reference_time. A pinned version is validated at the same
+    reference_time - expired, future or missing versions raise explicitly
+    instead of returning an empty dictionary. reference_time=None defaults to
+    now UTC; historical replay must pass the original reference time.
     """
+    ref = _normalize_reference_time(reference_time)
+    version = _resolve_dictionary_version("role_aliases", ref, dictionary_version)
     t = table("metadata", "role_aliases")
-    if dictionary_version is None:
-        dictionary_version = _spark().sql(
-            f"SELECT MAX(dictionary_version) AS v FROM {t}"
-        ).first()["v"]
-        if dictionary_version is None:
-            raise MetadataConfigurationError("role_aliases dictionary is empty")
-    return _spark().sql(
-        f"SELECT * FROM {t} WHERE dictionary_version = {int(dictionary_version)} "
-        f"AND is_enabled = true "
-        f"AND effective_from <= current_timestamp() "
-        f"AND (effective_to IS NULL OR effective_to > current_timestamp())"
+    rows = _spark().sql(
+        f"SELECT * FROM {t} WHERE dictionary_version = {version} "
+        f"AND {_effective_alias_predicate(ref)} "
+        f"ORDER BY role_id, alias, match_type, matching_priority"
     ).collect()
+    if not rows:
+        raise MetadataConfigurationError(
+            f"Missing configuration: role_aliases version {version} has no "
+            f"enabled aliases effective at {_utc_text(ref)} UTC")
+    return rows
 
 
-def get_active_skill_dictionary(dictionary_version: int = None):
-    """Enabled, currently effective skill aliases (bounded by dictionary size)."""
+def get_active_skill_dictionary(dictionary_version: int = None,
+                                reference_time: datetime = None):
+    """Enabled skill aliases effective at an explicit UTC reference time."""
+    ref = _normalize_reference_time(reference_time)
+    version = _resolve_dictionary_version("skill_dictionary", ref, dictionary_version)
     t = table("metadata", "skill_dictionary")
-    if dictionary_version is None:
-        dictionary_version = _spark().sql(
-            f"SELECT MAX(dictionary_version) AS v FROM {t}"
-        ).first()["v"]
-        if dictionary_version is None:
-            raise MetadataConfigurationError("skill_dictionary is empty")
-    return _spark().sql(
-        f"SELECT * FROM {t} WHERE dictionary_version = {int(dictionary_version)} "
-        f"AND is_enabled = true "
-        f"AND effective_from <= current_timestamp() "
-        f"AND (effective_to IS NULL OR effective_to > current_timestamp())"
+    rows = _spark().sql(
+        f"SELECT * FROM {t} WHERE dictionary_version = {version} "
+        f"AND {_effective_alias_predicate(ref)} "
+        f"ORDER BY skill_id, alias, matching_priority"
     ).collect()
+    if not rows:
+        raise MetadataConfigurationError(
+            f"Missing configuration: skill_dictionary version {version} has no "
+            f"enabled aliases effective at {_utc_text(ref)} UTC")
+    return rows
+
+
+def resolve_dictionary_version(dictionary: str, reference_time: datetime = None) -> int:
+    """Latest eligible version of role_aliases/skill_dictionary at reference_time."""
+    ref = _normalize_reference_time(reference_time)
+    return _resolve_dictionary_version(dictionary, ref)
+
+
+def resolve_common_dictionary_version(reference_time: datetime = None,
+                                      dictionary_version: int = None) -> int:
+    """Role/skill aligned dictionary version at an explicit UTC reference time.
+
+    Without a pin, returns the highest version that has enabled aliases
+    effective at reference_time in BOTH dictionaries. With a pin, validates
+    that exact version at the same reference_time in both. Unavailable -> raise.
+    """
+    ref = _normalize_reference_time(reference_time)
+    if dictionary_version is not None:
+        version = _dictionary_version_arg(dictionary_version)
+        for name in _DICTIONARY_TABLES:
+            _resolve_dictionary_version(name, ref, version)
+        return version
+    eff = _effective_alias_predicate(ref)
+    role_t = table("metadata", "role_aliases")
+    skill_t = table("metadata", "skill_dictionary")
+    row = _spark().sql(
+        f"SELECT MAX(v) AS v FROM ("
+        f"  SELECT DISTINCT dictionary_version AS v FROM {role_t} WHERE {eff} "
+        f"  INTERSECT "
+        f"  SELECT DISTINCT dictionary_version AS v FROM {skill_t} WHERE {eff})"
+    ).first()
+    if row is None or row["v"] is None:
+        raise MetadataConfigurationError(
+            f"Missing configuration: no common role/skill dictionary version "
+            f"is effective at {_utc_text(ref)} UTC")
+    return int(row["v"])
 
 
 def get_request_budget(source_id: str):
@@ -141,11 +275,15 @@ def get_request_budget(source_id: str):
     return rows
 
 
-def get_checkpoint(source_id: str, country_code: str, role_id: str):
+def get_checkpoint(source_id: str, country_code: str, role_id: str, *,
+                   include_watermark_micros: bool = False):
     """Checkpoint for a scope, or None. A missing checkpoint is a VALID state
-    (first run / full reprocess); it is not an error by itself."""
+    (first run / full reprocess). Silver requests an absolute watermark for
+    comparisons that must be independent of the Spark client timezone."""
+    cols = ("*, unix_micros(last_successful_watermark) AS watermark_micros"
+            if include_watermark_micros else "*")
     df = _spark().sql(
-        f"SELECT * FROM {table('metadata', 'checkpoints')} "
+        f"SELECT {cols} FROM {table('metadata', 'checkpoints')} "
         f"WHERE source_id = '{_esc(source_id)}' "
         f"AND country_code = '{_esc(country_code)}' "
         f"AND role_id = '{_esc(role_id)}' LIMIT 2"
@@ -192,9 +330,11 @@ def start_pipeline_run(pipeline_name: str, run_mode: str, source_id: str,
     # Idempotent by run_id: retry of the same logical run must not duplicate the row.
     df.createOrReplaceTempView("jl_new_run")
     t = table("metadata", "pipeline_runs")
+    columns = df.columns
+    values = ", ".join(f"src.{name}" for name in columns)
     _spark().sql(
         f"MERGE INTO {t} AS tgt USING jl_new_run AS src ON tgt.run_id = src.run_id "
-        f"WHEN NOT MATCHED THEN INSERT *"
+        f"WHEN NOT MATCHED THEN INSERT ({', '.join(columns)}) VALUES ({values})"
     )
     return run_id
 
@@ -250,7 +390,10 @@ def record_posting_observation(run_id: str, posting_key: str, source_id: str,
     _spark().sql(
         f"MERGE INTO {t} AS tgt USING jl_new_obs AS src "
         f"ON tgt.run_id = src.run_id AND tgt.posting_key = src.posting_key "
-        f"WHEN NOT MATCHED THEN INSERT *"
+        f"WHEN NOT MATCHED THEN INSERT (run_id, posting_key, source_id, observed_at, "
+        f"observed_payload_hash, observation_status, request_id, created_at) VALUES "
+        f"(src.run_id, src.posting_key, src.source_id, src.observed_at, "
+        f"src.observed_payload_hash, src.observation_status, src.request_id, src.created_at)"
     )
 
 

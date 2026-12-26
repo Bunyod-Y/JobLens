@@ -42,9 +42,11 @@ _SKILL_SCHEMA = StructType([
 ])
 
 
-def load_skill_dictionary(dictionary_version: int = None) -> DataFrame:
-    """Enabled, effective skill aliases with precomputed word-boundary patterns."""
-    rows = md.get_active_skill_dictionary(dictionary_version)
+def load_skill_dictionary(dictionary_version: int = None,
+                          reference_time=None) -> DataFrame:
+    """Enabled skill aliases active at reference_time with word-boundary patterns."""
+    rows = md.get_active_skill_dictionary(
+        dictionary_version, reference_time=reference_time)
     data = []
     for r in rows:
         norm = (r["normalized_alias"] or str(r["alias"]).strip()).lower()
@@ -54,16 +56,18 @@ def load_skill_dictionary(dictionary_version: int = None) -> DataFrame:
     return _spark().createDataFrame(data, schema=_SKILL_SCHEMA)
 
 
-def extract_skills(postings_df: DataFrame, dictionary_version: int) -> DataFrame:
-    """Extract current-state skills for postings.
+def extract_skills(postings_df: DataFrame, dictionary_version: int,
+                   reference_time=None) -> DataFrame:
+    """Extract current-state skills for postings using the pinned dictionary.
 
     postings_df must carry: posting_key, normalized_title, description.
     Returns (posting_key, skill_id, dictionary_version, matched_aliases) with
     matched_aliases = sorted distinct matched alias strings (never empty).
+    reference_time must be the same time used to resolve dictionary_version.
     """
     postings_df.createOrReplaceTempView("jl_skill_postings")
-    load_skill_dictionary(dictionary_version).createOrReplaceTempView(
-        "jl_skill_aliases")
+    load_skill_dictionary(dictionary_version, reference_time=reference_time) \
+        .createOrReplaceTempView("jl_skill_aliases")
     matched = _spark().sql("""
         SELECT /*+ BROADCAST(a) */
                p.posting_key, a.skill_id,
@@ -79,9 +83,11 @@ def extract_skills(postings_df: DataFrame, dictionary_version: int) -> DataFrame
     return matched.withColumn("dictionary_version", F.lit(int(dictionary_version)))
 
 
-def matching_alias_ids(title: str, description: str, dictionary_version: int = None):
+def matching_alias_ids(title: str, description: str,
+                       dictionary_version: int = None, reference_time=None):
     """Driver-side helper for tests: matching skill_ids for one text pair."""
-    aliases = load_skill_dictionary(dictionary_version)
+    aliases = load_skill_dictionary(
+        dictionary_version, reference_time=reference_time)
     text = " ".join([(title or ""), (description or "")]).lower()
     rows = aliases.collect()
     out = []

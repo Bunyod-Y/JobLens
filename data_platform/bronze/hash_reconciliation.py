@@ -13,61 +13,37 @@ authoritative history. This module provides:
       date for the Bronze versions of ONE run (Scenario H / failure F04), applying
       the same recency guard as the normal writer (an older run can never rewind).
 
-Normal ingestion NEVER scans bronze.adzuna_jobs wholesale: it joins the small
-incoming batch against the helper only. Full-table scans happen exclusively in
-these maintenance/recovery functions - that is the documented performance trade-off
-of keeping Bronze authoritative while avoiding per-run Bronze scans.
-
-Deterministic rebuild ordering: ingested_at DESC, observation_order DESC, run_id
-DESC - the mirror of the writer's recency guard, so a rebuild and normal writes can
-never disagree about which version is 'latest'.
+Rebuilds and targeted reconciliation both rank authoritative versions before
+the helper MERGE. Only the full rebuild removes orphan rows.
 """
 
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession, Window, functions as F
 
 from data_platform.bronze import bronze_writer as bw
+from data_platform.bronze.timeline import position, versions
 
 
 def _spark():
     return SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
 
 
-def _esc(value: str) -> str:
-    return str(value).replace("'", "''")
-
-
-_DERIVED_SQL = """
-SELECT run_id, source, ingested_at, payload_hash, posting_key, source2, country_code,
-       source_job_id, observation_order,
-       row_number() OVER (PARTITION BY posting_key
-                          ORDER BY ingested_at DESC, observation_order DESC, run_id DESC) AS rn
-FROM (
-  SELECT run_id, source, ingested_at, payload_hash,
-         concat(source, ':', variant_get(request_context, '$.country_code', 'string'),
-                ':', cast(payload:id AS string)) AS posting_key,
-         source AS source2,
-         variant_get(request_context, '$.country_code', 'string') AS country_code,
-         cast(payload:id AS string) AS source_job_id,
-         cast(variant_get(request_context, '$.observation_order', 'string') AS int) AS observation_order
-  FROM {bronze}
-) d
-"""
-
-
-def _recomputed(view_name: str, where: str = "1=1"):
-    bronze = bw.bronze_table()
-    return _spark().sql(_DERIVED_SQL.format(bronze=bronze)).filter(where) \
-        .withColumnRenamed("payload_hash", "latest_payload_hash") \
-        .withColumnRenamed("run_id", "latest_bronze_run_id") \
-        .withColumnRenamed("ingested_at", "latest_ingested_at") \
-        .withColumnRenamed("observation_order", "latest_observation_order") \
-        .filter("rn = 1").drop("rn")
+def _recomputed(keys=None):
+    history = versions(_spark())
+    if keys is not None:
+        history = history.join(keys.select("posting_key"), "posting_key", "left_semi")
+    window = Window.partitionBy("posting_key").orderBy(F.expr(position("v")).desc())
+    return (history.alias("v").withColumn("rn", F.row_number().over(window))
+            .filter("rn = 1").drop("rn")
+            .withColumnRenamed("payload_hash", "latest_payload_hash")
+            .withColumnRenamed("run_id", "latest_bronze_run_id")
+            .withColumnRenamed("ingested_at", "latest_ingested_at")
+            .withColumnRenamed("observation_order", "latest_observation_order"))
 
 
 def verify_latest_hash() -> dict:
     """Read-only: compare helper business fields against recomputed-from-Bronze state."""
     helper = bw.helper_table()
-    recomputed = _recomputed("verify").select(
+    recomputed = _recomputed().select(
         "posting_key", "latest_payload_hash", "latest_bronze_run_id",
         "latest_ingested_at", "latest_observation_order")
     recomputed.createOrReplaceTempView("jl_helper_verify_src")
@@ -92,67 +68,25 @@ def rebuild_latest_hash() -> dict:
     """Full authoritative rebuild of the helper from Bronze history."""
     helper = bw.helper_table()
     before = _spark().sql(f"SELECT COUNT(*) AS n FROM {helper}").first()["n"]
-    recomputed = _recomputed("rebuild").selectExpr(
-        "posting_key", "source2 AS source", "country_code", "source_job_id",
-        "latest_payload_hash", "latest_bronze_run_id", "latest_ingested_at",
-        "latest_observation_order")
-    recomputed.createOrReplaceTempView("jl_helper_rebuild_src")
-    _spark().sql(
-        f"MERGE INTO {helper} AS tgt USING jl_helper_rebuild_src AS src "
-        f"ON tgt.posting_key = src.posting_key "
-        f"WHEN MATCHED THEN UPDATE SET "
-        f"  latest_payload_hash = src.latest_payload_hash, "
-        f"  latest_bronze_run_id = src.latest_bronze_run_id, "
-        f"  latest_ingested_at = src.latest_ingested_at, "
-        f"  latest_observation_order = src.latest_observation_order, "
-        f"  updated_at = current_timestamp() "
-        f"WHEN NOT MATCHED THEN INSERT (posting_key, source, country_code, source_job_id, "
-        f"  latest_payload_hash, latest_bronze_run_id, latest_ingested_at, "
-        f"  latest_observation_order, updated_at) VALUES (src.posting_key, src.source, "
-        f"  src.country_code, src.source_job_id, src.latest_payload_hash, "
-        f"  src.latest_bronze_run_id, src.latest_ingested_at, "
-        f"  src.latest_observation_order, current_timestamp()) "
-        f"WHEN NOT MATCHED BY SOURCE THEN DELETE"
-    )
+    _recomputed().createOrReplaceTempView("jl_helper_rebuild_src")
+    bw.merge_helper("jl_helper_rebuild_src", rebuild=True)
     after = _spark().sql(f"SELECT COUNT(*) AS n FROM {helper}").first()["n"]
     verification = verify_latest_hash()
     return {"helper_before": before, "helper_after": after,
             "post_rebuild_consistent": verification["consistent"]}
 
 
-def reconcile_run(run_id: str) -> dict:
-    """Targeted recovery: sync helper state for the Bronze versions of ONE run.
+def reconcile_run(run_id: str, keys=None) -> dict:
+    """Reconcile affected keys to their global winner, even if the helper is missing.
 
-    Used after a crash between Bronze persistence and the helper update (failure F04,
-    Scenario H). Applies the writer's recency guard, so a reconciled older run can
-    never rewind a newer helper state.
+    Recovery may supply the original winners to include UNCHANGED observations.
+    The standalone F04 path derives keys from the run's persisted versions.
     """
-    helper = bw.helper_table()
-    run_rows = _recomputed("reconcile").filter(f"latest_bronze_run_id = '{_esc(run_id)}'")
-    missing_before = _spark().sql(
-        f"SELECT COUNT(*) AS n FROM {helper} "
-        f"WHERE latest_bronze_run_id = '{_esc(run_id)}'").first()["n"]
-    run_rows.createOrReplaceTempView("jl_helper_reconcile_src")
-    _spark().sql(
-        f"MERGE INTO {helper} AS tgt USING jl_helper_reconcile_src AS src "
-        f"ON tgt.posting_key = src.posting_key "
-        f"WHEN MATCHED AND src.latest_payload_hash <> tgt.latest_payload_hash "
-        f"  AND (src.latest_ingested_at > tgt.latest_ingested_at "
-        f"       OR (src.latest_ingested_at = tgt.latest_ingested_at "
-        f"           AND src.latest_observation_order > tgt.latest_observation_order)) "
-        f"THEN UPDATE SET latest_payload_hash = src.latest_payload_hash, "
-        f"  latest_bronze_run_id = src.latest_bronze_run_id, "
-        f"  latest_ingested_at = src.latest_ingested_at, "
-        f"  latest_observation_order = src.latest_observation_order, "
-        f"  updated_at = current_timestamp() "
-        f"WHEN NOT MATCHED THEN INSERT (posting_key, source, country_code, source_job_id, "
-        f"  latest_payload_hash, latest_bronze_run_id, latest_ingested_at, "
-        f"  latest_observation_order, updated_at) VALUES (src.posting_key, src.source2, "
-        f"  src.country_code, src.source_job_id, src.latest_payload_hash, "
-        f"  src.latest_bronze_run_id, src.latest_ingested_at, "
-        f"  src.latest_observation_order, current_timestamp())"
-    )
-    current_for_run = _spark().sql(
-        f"SELECT COUNT(*) AS n FROM {helper} "
-        f"WHERE latest_bronze_run_id = '{_esc(run_id)}'").first()["n"]
-    return {"run_versions_reconciled": current_for_run, "pre_existing_current": missing_before}
+    if keys is None:
+        keys = versions(_spark()).filter(F.col("run_id") == run_id)
+    where = f"latest_bronze_run_id = '{bw._esc(run_id)}'"
+    before = bw._count(bw.helper_table(), where)
+    _recomputed(keys).createOrReplaceTempView("jl_helper_reconcile_src")
+    bw.merge_helper("jl_helper_reconcile_src")
+    return {"run_versions_reconciled": bw._count(bw.helper_table(), where),
+            "pre_existing_current": before}

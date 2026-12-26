@@ -8,12 +8,11 @@ row-by-row writes, never multiple small transactions during a healthy run:
       (idempotent persistence; BR-DQ-04).
   update_latest_hash      : recency-guarded MERGE into bronze.latest_payload_hash.
       UNCHANGED postings are never fed to the MERGE (healthy helper rows are not
-      rewritten); the MATCHED guard (newer ingested_at, or equal timestamp with a
-      higher observation_order) makes older replayed runs unable to rewind state.
-  record_observations     : ONE batch insert-only MERGE into
-      metadata.posting_observations keyed (run_id, posting_key) - batch form of the
-      Phase 3 writer with identical first-writer-wins semantics, so duplicate
-      postings across pages/aliases and replays collapse to one observation.
+      rewritten); the guard compares
+      (ingested_at, observation_order, run_id), even for equal payload hashes.
+  record_observations     : ONE batched MERGE into
+      metadata.posting_observations keyed (run_id, posting_key) - equal-hash recovery may repair status
+      and logical timestamp, never replace a different observation.
 
 Observations are written only AFTER the corresponding versions are durably persisted
 (or verified against existing durable Bronze state) - a failed Bronze write can never
@@ -33,6 +32,7 @@ All writes resolve through config.settings (ENVIRONMENT=test -> joblens.test.*).
 
 from pyspark.sql import SparkSession, functions as F
 
+from data_platform.bronze.timeline import events_at, expected_status, position, references
 from data_platform.shared import metadata_reader as md
 
 
@@ -84,90 +84,132 @@ def persist_bronze_versions(classified_df, run_id: str, source: str, ingested_at
     return {"attempted": attempted, "inserted": after - before, "present_for_run": after}
 
 
-def update_latest_hash(classified_df, run_id: str, source: str, ingested_at) -> dict:
-    """Recency-guarded MERGE of NEW+CHANGED postings into bronze.latest_payload_hash.
+def merge_helper(view: str, *, rebuild=False):
+    """All paths consume the same columns. Only rebuild may rewind or remove orphans."""
+    src = position("src", helper=True)
+    tgt = position("tgt", helper=True)
+    guard = (f"{src} > {tgt} OR ({src} = {tgt} AND "
+             "src.latest_payload_hash <> tgt.latest_payload_hash)")
+    if rebuild:
+        guard = "true"
+    delete = "WHEN NOT MATCHED BY SOURCE THEN DELETE" if rebuild else ""
+    _spark().sql(
+        f"MERGE INTO {helper_table()} AS tgt USING {view} AS src "
+        f"ON tgt.posting_key = src.posting_key "
+        f"WHEN MATCHED AND {guard} THEN UPDATE SET "
+        f"  latest_payload_hash = src.latest_payload_hash, "
+        f"  latest_bronze_run_id = src.latest_bronze_run_id, "
+        f"  latest_ingested_at = src.latest_ingested_at, "
+        f"  latest_observation_order = src.latest_observation_order, "
+        f"  updated_at = current_timestamp() "
+        f"WHEN NOT MATCHED THEN INSERT (posting_key, source, country_code, source_job_id, "
+        f"  latest_payload_hash, latest_bronze_run_id, latest_ingested_at, "
+        f"  latest_observation_order, updated_at) VALUES (src.posting_key, src.source, "
+        f"  src.country_code, src.source_job_id, src.latest_payload_hash, "
+        f"  src.latest_bronze_run_id, src.latest_ingested_at, "
+        f"  src.latest_observation_order, current_timestamp()) {delete}"
+    )
 
-    Feed only NEW+CHANGED rows: UNCHANGED postings keep their healthy helper row
-    untouched (no redundant rewrite of the complete row). The MATCHED guard blocks
-    older replayed runs from rewinding newer state.
-    """
-    t = helper_table()
-    src = classified_df.filter("classification IN ('NEW','CHANGED')")
+
+def update_latest_hash(classified_df, run_id: str, source: str, ingested_at) -> dict:
+    """Feed only durable NEW/CHANGED versions. Leave healthy UNCHANGED rows alone."""
+    src = classified_df.filter("classification IN ('NEW','CHANGED')").select(
+        "posting_key", "country_code", "source_job_id", F.lit(source).alias("source"),
+        F.col("payload_hash").alias("latest_payload_hash"),
+        F.lit(run_id).alias("latest_bronze_run_id"),
+        F.to_timestamp(F.lit(_ts(ingested_at))).alias("latest_ingested_at"),
+        F.col("observation_order").alias("latest_observation_order"))
     fed = src.count()
     src.createOrReplaceTempView("jl_helper_src")
-    _spark().sql(
-        f"MERGE INTO {t} AS tgt USING jl_helper_src AS src "
-        f"ON tgt.posting_key = src.posting_key "
-        f"WHEN MATCHED AND src.payload_hash <> tgt.latest_payload_hash "
-        f"  AND (timestamp('{_ts(ingested_at)}') > tgt.latest_ingested_at "
-        f"       OR (timestamp('{_ts(ingested_at)}') = tgt.latest_ingested_at "
-        f"           AND src.observation_order > tgt.latest_observation_order)) "
-        f"THEN UPDATE SET latest_payload_hash = src.payload_hash, "
-        f"  latest_bronze_run_id = '{_esc(run_id)}', "
-        f"  latest_ingested_at = timestamp('{_ts(ingested_at)}'), "
-        f"  latest_observation_order = src.observation_order, "
-        f"  updated_at = current_timestamp() "
-        f"WHEN NOT MATCHED THEN INSERT (posting_key, source, country_code, "
-        f"  source_job_id, latest_payload_hash, latest_bronze_run_id, latest_ingested_at, "
-        f"  latest_observation_order, updated_at) VALUES (src.posting_key, "
-        f"  '{_esc(source)}', src.country_code, src.source_job_id, src.payload_hash, "
-        f"  '{_esc(run_id)}', timestamp('{_ts(ingested_at)}'), src.observation_order, "
-        f"  current_timestamp())"
-    )
-    current_for_run = _count(t, f"latest_bronze_run_id = '{_esc(run_id)}'")
+    merge_helper("jl_helper_src")
+    current_for_run = _count(helper_table(), f"latest_bronze_run_id = '{_esc(run_id)}'")
     return {"fed": fed, "current_for_run": current_for_run}
 
 
-def record_observations(classified_df, run_id: str, source: str, observed_at) -> dict:
-    """Batch insert-only MERGE of ALL observed postings (NEW/CHANGED/UNCHANGED)
-    into metadata.posting_observations on (run_id, posting_key).
+def verify_replay_observations(winners, run_id: str):
+    """Refuse to write versions if replay disagrees with an existing observation."""
+    recorded = _spark().sql(
+        f"SELECT posting_key, observed_payload_hash, observation_order AS recorded_order "
+        f"FROM {md.table('metadata', 'posting_observations')} WHERE run_id = '{_esc(run_id)}'")
+    replayed = winners.select("posting_key", "payload_hash", "observation_order")
+    conflicts = recorded.join(replayed, "posting_key", "left").where(
+        "payload_hash IS NULL OR NOT (observed_payload_hash <=> payload_hash) "
+        "OR (recorded_order IS NOT NULL AND NOT (recorded_order <=> observation_order))")
+    if not conflicts.isEmpty():
+        raise ValueError("Replay disagrees with a durable Bronze observation")
 
-    RECOVERY-SAFE CLASSIFICATION: the observation status is RE-DERIVED from
-    durable Bronze state, not taken from the in-memory classification:
-      * a posting whose exact (run, hash) version exists in Bronze -> the run
-        persisted it: CHANGED if an older version of the same posting exists,
-        else NEW;
-      * otherwise -> UNCHANGED.
-    This guarantees a recovery replay never reclassifies a persisted NEW/CHANGED
-    posting as UNCHANGED (Phase 4 recovery contract), while a fresh run derives
-    exactly the same statuses the in-memory classifier computed. Trade-off: a
-    bounded join against Bronze per run (page-sized source; full-Bronze scan only
-    in the sense of reading the version set - acceptable at pilot scale, and the
-    posting_key derivation stays read-time, never a physical column).
-    """
+
+def record_observations(classified_df, run_id: str, source: str, observed_at) -> dict:
+    """Verify the exact durable version or predecessor before recording an event."""
     t = md.table("metadata", "posting_observations")
-    versions = _spark().sql(
-        f"SELECT run_id AS v_run, payload_hash AS v_hash, "
-        f"concat(source, ':', "
-        f"  variant_get(request_context, '$.country_code', 'string'), ':', "
-        f"  cast(variant_get(payload, '$.id', 'string') AS string)) AS v_key "
-        f"FROM {bronze_table()}")
-    this_run = versions.where(F.col("v_run") == run_id) \
-        .select(F.col("v_hash").alias("hash_this"), F.col("v_key").alias("key_this"))
-    older = versions.where(F.col("v_run") != run_id).select("v_key").distinct() \
-        .withColumnRenamed("v_key", "key_older")
-    src = classified_df.select("posting_key", "payload_hash", "request_id")
-    total = src.count()
-    joined = src.join(this_run,
-                      (F.col("posting_key") == F.col("key_this")) &
-                      (F.col("payload_hash") == F.col("hash_this")), "left") \
-                 .join(older, F.col("posting_key") == F.col("key_older"), "left")
-    final = joined.select(
-        F.lit(run_id).alias("run_id"), "posting_key",
-        F.when(F.col("hash_this").isNotNull() & F.col("key_older").isNotNull(),
-               F.lit("CHANGED"))
-         .when(F.col("hash_this").isNotNull(), F.lit("NEW"))
-         .otherwise(F.lit("UNCHANGED")).alias("observation_status"),
-        "payload_hash", "request_id")
+    history = references(_spark(), events_at(classified_df, run_id, observed_at))
+    final = (classified_df.select("posting_key", "payload_hash", "request_id", "observation_order")
+             .join(history, "posting_key")
+             .select(F.lit(run_id).alias("run_id"), "posting_key",
+                     expected_status().alias("observation_status"), "payload_hash", "request_id",
+                     "observation_order"))
+    totals = final.agg(F.count("*").alias("total"), F.count("observation_status").alias("valid")).first()
+    total = totals.total
+    if total != totals.valid:
+        raise ValueError("Observation does not reference its applicable Bronze version")
     final.createOrReplaceTempView("jl_obs_src")
     _spark().sql(
         f"MERGE INTO {t} AS tgt USING jl_obs_src AS src "
         f"ON tgt.run_id = src.run_id AND tgt.posting_key = src.posting_key "
+        f"WHEN MATCHED AND tgt.observed_payload_hash = src.payload_hash "
+        f"  AND (tgt.observation_order IS NULL OR tgt.observation_order = src.observation_order) "
+        f"  AND (tgt.observation_order IS NULL OR tgt.observation_status <> src.observation_status "
+        f"       OR tgt.observed_at <> timestamp('{_ts(observed_at)}')) "
+        f"THEN UPDATE SET observation_status = src.observation_status, "
+        f"  observed_at = timestamp('{_ts(observed_at)}'), observation_order = src.observation_order "
         f"WHEN NOT MATCHED THEN INSERT (run_id, posting_key, source_id, observed_at, "
-        f"  observed_payload_hash, observation_status, request_id, created_at) VALUES "
+        f"  observed_payload_hash, observation_status, request_id, created_at, observation_order) VALUES "
         f"('{_esc(run_id)}', src.posting_key, '{_esc(source)}', "
         f"  timestamp('{_ts(observed_at)}'), src.payload_hash, src.observation_status, "
-        f"  src.request_id, current_timestamp())"
+        f"  src.request_id, current_timestamp(), src.observation_order)"
     )
     recorded = _count(t, f"run_id = '{_esc(run_id)}'")
     return {"observed": total, "recorded": recorded}
+
+
+_REJECTION_REASONS = {"NOT_AN_OBJECT": "UNSUPPORTED_PAYLOAD_STRUCTURE",
+                      "MISSING_SOURCE_IDENTITY": "MISSING_SOURCE_ID"}
+
+
+def persist_rejections(rejected, run_id: str, source: str, ingested_at):
+    """Insert pre-Bronze evidence only. Fail before checkpoint on any missing evidence.
+
+    The run-local position distinguishes identical rejects. Payload previews,
+    request parameters and fabricated Bronze references must never reach this table.
+    """
+    if not rejected:
+        return
+    table = md.table("quarantine", "rejected_postings")
+    rows = [(f"{run_id}#{r['payload_hash']}#{r['observation_order']}", run_id, source,
+             r["payload_hash"], _REJECTION_REASONS[r["reason"]]) for r in rejected]
+    expected = _spark().createDataFrame(
+        rows, "rejection_id string, run_id string, source string, bronze_payload_hash string, "
+              "rejection_reason string")
+    expected.createOrReplaceTempView("jl_bronze_rejects")
+    _spark().sql(f"""
+        MERGE INTO {table} AS tgt USING jl_bronze_rejects AS src
+        ON tgt.rejection_id = src.rejection_id
+        WHEN NOT MATCHED THEN INSERT (
+            rejection_id, run_id, source, posting_key, source_job_id,
+            bronze_payload_hash, bronze_reference, rejection_reason, failed_rule_ids,
+            transformation_version, rejected_at, resolution_status, resolved_at
+        ) VALUES (
+            src.rejection_id, src.run_id, src.source, NULL, NULL,
+            src.bronze_payload_hash, NULL, src.rejection_reason, array('BR-DQ-02'),
+            1, timestamp('{_ts(ingested_at)}'), 'UNRESOLVED', NULL
+        )
+    """)
+    stored = _spark().sql(f"""
+        SELECT rejection_id, run_id, source, bronze_payload_hash, rejection_reason
+        FROM {table}
+        WHERE run_id = '{_esc(run_id)}' AND bronze_reference IS NULL
+          AND posting_key IS NULL AND source_job_id IS NULL
+          AND array_contains(failed_rule_ids, 'BR-DQ-02')
+    """)
+    if stored.count() != len(rows) or not expected.exceptAll(stored).isEmpty():
+        raise RuntimeError("Bronze rejection evidence did not reconcile")

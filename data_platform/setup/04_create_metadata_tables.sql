@@ -187,7 +187,8 @@ CREATE TABLE IF NOT EXISTS joblens.metadata.pipeline_runs (
   dictionary_version INT COMMENT 'Skill/role dictionary version used.',
   error_code STRING COMMENT 'Terminal error classification, if failed.',
   created_at TIMESTAMP NOT NULL COMMENT 'UTC row creation time.',
-  updated_at TIMESTAMP NOT NULL COMMENT 'UTC last modification time.'
+  updated_at TIMESTAMP NOT NULL COMMENT 'UTC last modification time.',
+  dictionary_reference_time TIMESTAMP COMMENT 'UTC instant used with dictionary_version for Silver role and skill resolution. NULL for legacy and non-Silver runs.'
 )
 COMMENT 'Logical pipeline run registry. Grain: one row per run_id; execution attempts are separate (query_manifests + job system retries never duplicate this row). MVP: one run covers one source+country+role scope; multi-source orchestration reuses the model via separate runs.';
 
@@ -263,7 +264,8 @@ CREATE TABLE IF NOT EXISTS joblens.metadata.posting_observations (
   observed_payload_hash STRING COMMENT 'Payload hash at observation time (change detection without re-storing payloads).',
   observation_status STRING NOT NULL COMMENT 'NEW / CHANGED / UNCHANGED vs previously observed state.',
   request_id STRING COMMENT 'First request that surfaced this posting in the run.',
-  created_at TIMESTAMP NOT NULL COMMENT 'UTC row creation time.'
+  created_at TIMESTAMP NOT NULL COMMENT 'UTC row creation time.',
+  observation_order INT COMMENT 'Zero-based position of the winning record within the run. NULL for legacy observations without authoritative position evidence.'
 )
 COMMENT 'Postings observed per run without re-storing payloads. Grain: one row per (run_id, posting_key); duplicates from multiple aliases or pages collapse to one observation. NEW/CHANGED/UNCHANGED status feeds market_trends first_seen_at semantics (Phase 6).';
 

@@ -35,17 +35,17 @@ a killed process would leave things:
    reset).
 3. **Monotonic watermark.** The Silver checkpoint advances only when a run
    has no critical DQ failure AND observed events beyond the current
-   watermark; a replay-only recovery never re-advances (an S-F08 recovery
-   confirms with `no_new_events: true`). Late-arriving Bronze rows older
-   than the watermark are picked up by `overlap_seconds`, never by moving
-   the watermark back.
+   watermark. A recovery that only replays the checkpoint boundary leaves
+   the checkpoint in place. The boundary is included to catch exact-time
+   arrivals. Older arrivals can be picked up within `overlap_seconds` or
+   by an explicit Silver rebuild.
 4. **DQ from durable state only.** All 14 checks read the tables, not
    in-flight DataFrames, and record evidence keyed idempotently
    (`quality_result_id = run_id#check_id#table_name`), so a re-run after a
    crash re-records the same verdicts instead of duplicating rows.
-5. **Quarantine anti-join.** SCD input excludes every durably quarantined
-   (run_id, payload_hash) pair, so a posting's older rejected versions can
-   never become business versions in a recovery rebuild.
+5. **Quarantine anti-join.** SCD input excludes durably quarantined
+   (run_id, payload_hash) pairs with a Bronze reference. Silver convergence
+   compares stored rejection IDs. Pre-Bronze evidence remains independent.
 
 ## Quarantine resolution lifecycle
 

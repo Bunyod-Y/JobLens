@@ -49,37 +49,46 @@ data, never a replacement for the original.
 
 `bronze/change_detection.py`:
 
-1. `extract_batch` splits fetched records into eligible and rejected (missing
-   source identity -> rejected WITH evidence, never silently dropped; DQ-02
-   records a WARNING; quarantine routing is a Silver concern, Phase 5+).
+1. `extract_batch` accepts nonblank strings and JSON integers, excluding
+   booleans. The blank check uses Unicode whitespace. Original spelling,
+   spaces in nonblank identifiers and leading zeros are preserved. Other
+   JSON values never reach deduplication. Only a reason, source position
+   and canonical hash are kept for each rejected record.
 2. `resolve_conflicts` deduplicates within the batch via
    `row_number() OVER (PARTITION BY posting_key ORDER BY observation_order
    DESC, payload_hash DESC)` - deterministic tie-breaking, never Spark row order
    (BR-09).
-3. `classify` broadcast-joins winners against `latest_payload_hash`:
-   absent key -> NEW; different hash -> CHANGED; equal hash -> UNCHANGED.
+3. `classify` joins fresh winners to `latest_payload_hash`. Recovery instead
+   compares each winner to its strict predecessor in authoritative Bronze
+   history. No predecessor means NEW, an equal hash means UNCHANGED and
+   a different hash means CHANGED.
 
-Helper updates (`bronze/bronze_writer.py`): only NEW+CHANGED rows are fed to the
-MERGE (UNCHANGED postings never rewrite healthy helper rows); the MATCHED guard
-(newer `ingested_at`, or equal timestamp with higher `observation_order`)
-prevents an older replayed run from rewinding newer state. A->B->A reversion
-yields three Bronze versions with the helper pointing back at A (BR-06).
-
-`bronze/hash_reconciliation.py` provides `verify_latest_hash` (read-only drift
-check), `rebuild_latest_hash` (full authoritative rebuild from Bronze,
-including DELETE of orphaned helper rows) and `reconcile_run` (targeted F04
-recovery, Scenario H). Normal ingestion NEVER full-scans Bronze - it joins the
-small incoming batch against the helper only.
+The normal writer, targeted recovery and full rebuild order durable versions
+by `(ingested_at, observation_order, run_id)`. The greatest tuple wins. A
+newer version repairs stale helper lineage even if its hash matches the
+helper. Healthy UNCHANGED rows do not create versions. Targeted recovery
+ranks all versions for affected keys, including later runs. Only the full
+rebuild removes orphans. Recovery, observation verification and DQ can scan
+Bronze history. The fresh classification path uses the helper.
 
 ## 4. Writers - one batched MERGE per table per run
 
 * `persist_bronze_versions`: insert-only MERGE on `(run_id, payload_hash)` -
   replays and recoveries find existing versions and skip (BR-DQ-04).
 * `update_latest_hash`: recency-guarded MERGE (above).
-* `record_observations`: insert-only MERGE on `(run_id, posting_key)` into
-  `metadata.posting_observations`; statuses are RE-DERIVED from durable Bronze
-  state (recovery-safe: a persisted NEW is never reclassified UNCHANGED -
-  REC-02), first-writer-wins on duplicates (BR-27).
+* `record_observations` verifies the durable version or predecessor and
+  merges on `(run_id, posting_key)`. A matching hash allows a repair to the
+  original logical timestamp and classification. A different existing hash
+  is never overwritten.
+* `persist_rejections` uses the existing `quarantine.rejected_postings` table
+  for occurrences rejected before Bronze. For these rows only, the identity
+  is `run_id#payload_hash#observation_order` (zero-based across pages).
+  Separate occurrences of the same payload remain distinguishable. Silver's
+  persisted-version identities remain unchanged. The writer stores the
+  source, canonical hash, reason, BR-DQ-02 rule, rule version 1 and logical
+  timestamp. Both identity fields and the Bronze reference stay null.
+  The insert-only MERGE preserves resolution state. A failed write or
+  mismatched readback stops the run before checkpoint advancement.
 
 Batch MERGE rather than blind append: an append cannot deduplicate on replay;
 MERGE makes replay safety structural. Cost at page-bounded batches is
@@ -119,7 +128,7 @@ failure_injection=None, run_mode="MANUAL")`:
 4. Per planned page: reserve budget -> PENDING manifest attempt -> fetch ->
    validate -> consume -> manifest outcome. Mid-run exhaustion stops issuing
    requests and records a BLOCKED pseudo-attempt (BR-16).
-5. Change detection -> Bronze persist -> helper update -> observations
+5. Change detection -> rejection evidence -> Bronze persist -> helper update -> observations
    (durable-state metrics) -> Bronze DQ (BR-DQ-01..08) -> coverage evaluation
    -> checkpoint (only when EVERY precondition holds) -> run finalization.
 
@@ -158,10 +167,21 @@ missing job in a listing is NEVER deletion evidence (absence is ambiguous).
 
 `quality/bronze_checks.py` BR-DQ-01..08 recorded per run (idempotent MERGE on
 `quality_result_id`); BR-DQ-09/10 are suite-level. Critical failures block
-checkpoint advancement and fail the run. All checks read DURABLE state only,
-so results are independently replayable.
+checkpoint advancement and fail the run. BR-DQ-02 reconciles rejection counts
+and distinct IDs. BR-DQ-06 checks the applicable version at observation
+time using the winning position now stored in `posting_observations`.
+Existing tables require `setup/11_observation_order_migration.sql` before
+deploying the writer. The migration fills a missing position only from a
+unique Bronze version matching the observation's key, run, source, time,
+and hash. It leaves legacy rows without that evidence null. BR-DQ-06
+fails closed for exact timestamp ties when position evidence is missing.
 
 ## 11. Testing
+
+For local Phase 5.1 regressions use standalone PySpark 4.1.1 and Java 21.
+Run `python -B -m unittest discover -s tests/review -v` from the repository
+root. The suite uses local Spark reads and intercepts MERGEs. The legacy
+`reproduce_phase5_inputs.py` characterizes the pre-fix baseline.
 
 `tests/bronze/fixtures.py` (deterministic synthetic data; per-execution
 budget identities AND posting-id blocks so the suite runs repeatedly with no
@@ -206,6 +226,6 @@ negligible; the standard remedy if volume ever grows is a scheduled
 
 ## 13. Deliberately NOT done (Phase 5+)
 
-Silver/Gold transformations, quarantine routing, skill matching, snapshots,
+Silver/Gold transformations, skill matching, snapshots,
 external adapters, secrets, scheduling. Raw payloads stay exactly as received
 - invalid-looking business fields (titles, salaries) are a Silver concern.

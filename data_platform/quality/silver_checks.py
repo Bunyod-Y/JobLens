@@ -264,13 +264,19 @@ def sl_dq_12_quarantine_consistency(run_id):
        OR length(bronze_payload_hash) <> 64
        OR transformation_version <= 0
     """)
+    duplicates = _count(f"""
+        SELECT count(*) AS n FROM (
+          SELECT rejection_id FROM {q}
+          GROUP BY rejection_id HAVING count(*) > 1
+        )
+    """)
     unresolved = _count(f"SELECT COUNT(*) AS n FROM {q} "
                         f"WHERE resolution_status = 'UNRESOLVED'")
     return _record(run_id, "SL-DQ-12", "quarantine_consistency", "CRITICAL",
-                   "PASS" if n == 0 else "FAIL", "rejected_postings",
-                   expected="taxonomy/resolution/hash rules hold",
-                   actual=f"{n} violations; {unresolved} unresolved open",
-                   failed_count=n)
+                   "PASS" if not (n or duplicates) else "FAIL", "rejected_postings",
+                   expected="valid taxonomy, resolution and hash; unique rejection IDs",
+                   actual=f"{n} invalid rows, {duplicates} duplicate IDs, {unresolved} unresolved",
+                   failed_count=n + duplicates)
 
 
 def sl_dq_13_bronze_silver_reconciliation(run_id, affected_keys_df: DataFrame):
@@ -287,7 +293,8 @@ def sl_dq_13_bronze_silver_reconciliation(run_id, affected_keys_df: DataFrame):
            OR (NOT EXISTS (SELECT 1 FROM {sw.current_table()} c
                            WHERE c.posting_key = a.posting_key)
           AND NOT EXISTS (SELECT 1 FROM {sw.quarantine_table()} q
-                          WHERE q.posting_key = a.posting_key))
+                          WHERE q.posting_key = a.posting_key
+                            AND q.bronze_reference IS NOT NULL))
     """)
     return _record(run_id, "SL-DQ-13", "bronze_silver_reconciliation",
                    "CRITICAL", "PASS" if n == 0 else "FAIL",

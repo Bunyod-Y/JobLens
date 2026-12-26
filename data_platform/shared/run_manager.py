@@ -161,10 +161,12 @@ def initialize_run(pipeline_name: str, run_mode: str, source_id: str, country_co
     # Explicit schema: the row carries NULLs (completed_at, metrics), which make
     # createDataFrame type inference fail (CANNOT_DETERMINE_TYPE) on Spark Connect.
     spark.createDataFrame([Row(**row)], _RUN_SCHEMA).createOrReplaceTempView("jl_run_src")
+    columns = _RUN_SCHEMA.fieldNames()
+    values = ", ".join(f"src.{name}" for name in columns)
     spark.sql(
         f"MERGE INTO {t} AS tgt USING jl_run_src AS src "
         f"ON tgt.run_id = src.run_id "
-        f"WHEN NOT MATCHED THEN INSERT * "
+        f"WHEN NOT MATCHED THEN INSERT ({', '.join(columns)}) VALUES ({values})"
     )
     return row
 
