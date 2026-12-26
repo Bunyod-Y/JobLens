@@ -1,6 +1,6 @@
 # JobLens Table Dictionary
 
-**Status 2026-12-24 (Phases 3–4 complete):** the `joblens` catalog, its six schemas, ALL TWELVE metadata tables and the FOUR Bronze tables exist as managed Delta tables (see Metadata / Bronze sections). Test-mode equivalents exist under `joblens.test.metadata_*`, `joblens.test.bronze_adzuna_jobs` and `joblens.test.bronze_latest_payload_hash` with identical schemas (single DDL source of truth). Silver/Gold/Quarantine tables are still PLANNED and will be created in Phases 5–7; the Phase column states when each is expected.
+**Status 2026-12-25 (Phase 5 Silver complete):** the `joblens` catalog, its six schemas, ALL TWELVE metadata tables, the FOUR Bronze tables, the THREE Silver tables and the quarantine table exist as managed Delta tables (see Metadata / Bronze / Silver / Quarantine sections). Test-mode equivalents exist under `joblens.test.metadata_*`, `joblens.test.bronze_adzuna_jobs`, `joblens.test.bronze_latest_payload_hash`, `joblens.test.silver_job_postings(_history)`, `joblens.test.silver_job_skills` and `joblens.test.quarantine_rejected_postings` with identical schemas (single DDL source of truth). Gold tables are still PLANNED (Phases 6–7); the Phase column states when each is expected.
 
 Grain = what exactly one row represents. Business key = the logical identity used for deduplication and joins. Write strategy = how the pipeline writes without duplicates on replay.
 
@@ -15,11 +15,13 @@ Created 2026-12-24 (Phase 4) from `data_platform/setup/07_create_bronze_tables.s
 
 ## Silver
 
+Created 2026-12-25 (Phase 5) from `data_platform/setup/09_create_silver_tables.sql` — production tables are EMPTY by design; all Phase 5 verification ran against the `joblens.test` twins (contracts `T-S1..T-S7` in `10_validate_silver.sql`, DQ checks `SL-DQ-01..14` in `data_platform/quality/silver_checks.py`). `posting_key` (`source:country:source_job_id`) is derived at read time, exactly like Bronze. Design: `docs/silver_data_model.md`, `docs/silver_transformations.md`, `docs/scd_type2.md`, `docs/silver_recovery.md`.
+
 | Table | Purpose | Grain / Business key | Write strategy | Upstream | Downstream | SCD | Sensitivity | Retention | Phase |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `joblens.silver.job_postings` | Current validated posting per business key `posting_key = source:country:id` | One row per active posting | MERGE on posting_key; compare payload_hash; unchanged rows update last_seen metadata only | bronze.adzuna_jobs + latest_payload_hash | Gold, job_skills | SCD Type 1 on current + SCD2 trigger on change | License-limited fields only; full text and predictions excluded | History retained while storage permission holds | 5 |
-| `joblens.silver.job_postings_history` | Closed historical versions with [valid_from, valid_to) intervals | One row per closed version; key: (posting_key, valid_from) | Close old interval + insert new on change; replay of same run never writes; A→B→A = 3 versions | job_postings (change path) | DQ-02 checks, audit | SCD Type 2 | Internal | Same as job_postings | 5 |
-| `joblens.silver.job_skills` | Skills extracted per posting per dictionary version | One row per (posting_key, skill_id, dictionary_version) | Recompute per dictionary_version; longest-alias-first word-boundary matching (SQL vs NoSQL, Java vs JavaScript, Spark vs Apache Spark, AWS vs Amazon Web Services) | job_postings + metadata.skill_dictionary | gold.skill_demand, job_explorer | Recomputable (derived) | Internal | Rebuildable; retain per dictionary_version | 5 |
+| `joblens.silver.job_postings` | Current projection per business key `posting_key = source:country:id` (ACTIVE or OUT_OF_SCOPE; unmatched roles retained, excluded from Gold) | One row per posting_key | Idempotent keyed MERGE on posting_key; business change (business_hash) = full business-column update, unchanged = metadata refresh (last_seen_at) | bronze.adzuna_jobs (per-key authoritative rebuild via affected keys from the Silver checkpoint) | Gold, job_skills | SCD Type 1 projection of SCD2 history | License-limited fields only; full text and predictions excluded | History retained while storage permission holds | 5 (exists, empty) |
+| `joblens.silver.job_postings_history` | Full SCD2 version chain per posting, INCLUDING the open current version (valid_to NULL, is_current true) | One row per (posting_key, version_number); version_number 1..n | Idempotent keyed MERGE on (posting_key, version_number); A→B→A = 3 versions; reversion never deletes history | job_postings change path | DQ checks, audit | SCD Type 2 | Internal | Same as job_postings | 5 (exists, empty) |
+| `joblens.silver.job_skills` | Skills extracted per posting per dictionary version, with matched-alias evidence | One row per (posting_key, skill_id, dictionary_version) | Survivor-set recompute per affected key: MERGE new rows + delete stale rows of the same key, never a global rewrite | silver job_postings current evidence + metadata.skill_dictionary (versioned) | gold.skill_demand, job_explorer | Recomputable (derived) | Internal | Rebuildable; retain per dictionary_version | 5 (exists, empty) |
 
 ## Gold (all keyed by snapshot_id)
 
@@ -54,9 +56,9 @@ Created 2026-12-24 (Phase 3) as managed Delta tables with named CHECK constraint
 
 ## Quarantine
 
-| Table | Purpose | Grain | Phase |
-| --- | --- | --- | --- |
-| `joblens.quarantine.rejected_postings` | Malformed/rejected records with reason codes, safe diagnostics and reprocessing state | One row per (run_id, rejection_id) | 4–5 |
+| Table | Purpose | Grain | Write strategy | Phase |
+| --- | --- | --- | --- | --- |
+| `joblens.quarantine.rejected_postings` | Structurally rejected Bronze versions with reason taxonomy (MISSING_SOURCE_ID / MISSING_TITLE / INVALID_COUNTRY / INVALID_POSTING_KEY / MISSING_TITLE conflict set / UNSUPPORTED_PAYLOAD_STRUCTURE), primary reason, failed-rule set and bronze lineage reference | One row per (run_id, payload_hash); rejection_id = run_id#payload_hash | Idempotent MERGE on rejection_id; a matched row only extends failed_rule_ids / repairs identity columns, resolution state never reset; resolution: UNRESOLVED → RESOLVED (with resolved_at) when a later version of the same posting is accepted into Silver | 5 (exists, empty) |
 
 ## Test
 
