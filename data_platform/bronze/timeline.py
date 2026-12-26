@@ -20,11 +20,9 @@ def versions(spark):
     """)
 
 
-def position(alias, *, helper=False):
-    """Lexicographic SQL key. Within-run duplicates were resolved before storage."""
-    fields = (("latest_ingested_at", "latest_observation_order", "latest_bronze_run_id")
-              if helper else ("ingested_at", "observation_order", "run_id"))
-    return "struct(" + ", ".join(f"{alias}.{name}" for name in fields) + ")"
+def position(alias):
+    """Read-time ordering key. Descending rank puts null fields below known values."""
+    return f"struct({alias}.ingested_at, {alias}.observation_order, {alias}.run_id)"
 
 
 def events_at(rows, run_id, ingested_at):

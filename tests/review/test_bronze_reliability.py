@@ -75,6 +75,72 @@ class BronzeReliability(LocalSparkCase):
         self.assertFalse(self.matched_guard(self.merges[-2], "jl_helper_reconcile_src"))
         self.assertFalse(self.matched_guard(self.merges[-3], "jl_helper_src"))
 
+    def test_r10_existing_key_update_and_replay(self):
+        self.view("latest_payload_hash", """
+            SELECT 'mock:GB:007' posting_key, 'A' latest_payload_hash, 'a' latest_bronze_run_id,
+                   timestamp('2026-01-01') latest_ingested_at, 0 latest_observation_order
+        """)
+        incoming = self.incoming("B", 2)
+        stamp = datetime(2026, 1, 2)
+        classified = classify(incoming, "latest_payload_hash")
+        self.assertEqual(classified.first().classification, "CHANGED")
+        self.assertEqual(writer.update_latest_hash(classified, "b", "mock", stamp)["fed"], 1)
+        merge = self.merges[-1]
+        self.assertTrue(self.matched_guard(merge, "jl_helper_src"))
+
+        # Simulate the selected update, then evaluate the original MERGE guard again.
+        updated = self.spark.table("jl_helper_src")
+        row = updated.first()
+        self.assertEqual((row.latest_payload_hash, row.latest_bronze_run_id,
+                          row.latest_observation_order), ("B", "b", 2))
+        updated.createOrReplaceTempView("latest_payload_hash")
+        self.assertFalse(self.matched_guard(merge, "jl_helper_src"))
+        replay = classify(incoming, "latest_payload_hash")
+        self.assertEqual(replay.first().classification, "UNCHANGED")
+        self.assertEqual(writer.update_latest_hash(replay, "b", "mock", stamp)["fed"], 0)
+
+    def test_r10_scalar_guard_orders_ties_and_nulls(self):
+        self.view("r10_cases", """
+            SELECT name, cast(s_at AS TIMESTAMP) s_at, s_pos, s_id, s_hash,
+                   cast(t_at AS TIMESTAMP) t_at, t_pos, t_id, t_hash, expected
+            FROM VALUES
+                ('newer same hash', '2026-01-02', 0, 'a', 'A', '2026-01-01', 9, 'z', 'A', true),
+                ('older different hash', '2026-01-01', 9, 'z', 'B', '2026-01-02', 0, 'a', 'A', false),
+                ('higher position', '2026-01-01', 2, 'a', 'A', '2026-01-01', 1, 'z', 'A', true),
+                ('higher run id', '2026-01-01', 1, 'b', 'A', '2026-01-01', 1, 'a', 'A', true),
+                ('lower run id', '2026-01-01', 1, 'a', 'B', '2026-01-01', 1, 'b', 'A', false),
+                ('exact replay', '2026-01-01', 1, 'a', 'A', '2026-01-01', 1, 'a', 'A', false),
+                ('equal position drift', '2026-01-01', 1, 'a', 'B', '2026-01-01', 1, 'a', 'A', true),
+                ('missing target time', '2026-01-01', 0, 'a', 'A', NULL, 9, 'z', 'A', true),
+                ('missing target position', '2026-01-01', 0, 'a', 'A', '2026-01-01', NULL, 'z', 'A', true),
+                ('missing target run id', '2026-01-01', 0, 'a', 'A', '2026-01-01', 0, NULL, 'A', true),
+                ('missing target hash', '2026-01-01', 0, 'a', 'A', '2026-01-01', 0, 'a', NULL, true),
+                ('tied null positions', '2026-01-01', NULL, 'b', 'A', '2026-01-01', NULL, 'a', 'A', true),
+                ('missing source position', '2026-01-01', NULL, 'z', 'B', '2026-01-01', 0, 'a', 'A', false),
+                ('missing source time', NULL, 9, 'z', 'B', '2026-01-01', 0, 'a', 'A', false),
+                ('nullable exact replay', NULL, NULL, NULL, 'A', NULL, NULL, NULL, 'A', false)
+            AS c(name, s_at, s_pos, s_id, s_hash, t_at, t_pos, t_id, t_hash, expected)
+        """)
+        for side, name in (("s", "r10_src"), ("t", "latest_payload_hash")):
+            self.view(name, f"""
+                SELECT name AS posting_key, {side}_at latest_ingested_at,
+                       {side}_pos latest_observation_order, {side}_id latest_bronze_run_id,
+                       {side}_hash latest_payload_hash, expected
+                FROM r10_cases
+            """)
+        writer.merge_helper("r10_src")
+        guard = self.merges[-1].split("WHEN MATCHED AND ", 1)[1].split(" THEN UPDATE", 1)[0]
+        self.assertNotIn("struct(", guard.lower())
+        # This is the actual generated predicate, including each NULL outcome.
+        actual = self.spark.sql(f"""
+            SELECT src.posting_key, src.expected, ({guard}) AS allowed
+            FROM r10_src src JOIN latest_payload_hash tgt ON tgt.posting_key = src.posting_key
+        """).collect()
+        self.assertEqual(len(actual), 15)
+        for row in actual:
+            with self.subTest(case=row.posting_key):
+                self.assertIs(row.allowed, row.expected)
+
     def test_r06_recover_first_after_second(self):
         self.versions()
         for day, run, digest, expected in [(1, "a", "A", "NEW"), (2, "b", "B", "CHANGED"),

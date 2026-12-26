@@ -62,3 +62,44 @@ Driver review. Resume it only with independently verified original context, or
 start an approved replacement run after checking partial output and checkpoint
 state. Keep production rollout gated on Driver acceptance of the test evidence
 and a separate cutover approval.
+
+## R10 helper MERGE validation and recovery
+
+Validate the patched writer against the existing Delta schemas in
+`joblens.test` before resuming either interrupted run. Use a fresh synthetic
+posting and confirm a normal ingestion run actually updates an existing helper
+row with a changed payload. A recovery-only run exercises the targeted helper
+path and cannot replace this check. Confirm same-hash newer lineage repairs,
+older rows leave the helper unchanged, equal timestamps and positions resolve
+by run ID, and exact replay retains the existing helper row and update time.
+Check equal-position hash drift separately. Use a disposable test-only Delta
+fixture for null target values if required because the normal helper DDL
+declares those fields non-null. Verify both normal and targeted writes see the
+same winner as the read-only rebuild comparison.
+
+After Driver approval, identify both original logical run IDs in the two failed
+test-job outputs. For each, record `pipeline_runs` status and `started_at`, the
+original fixture and config, request outcomes and budget counters, and the
+current Bronze, helper, observation, rejection, and checkpoint state. Treat the
+failure as an F04-like interruption only after confirming any persisted effects.
+A failed helper transaction can leave Bronze versions durable while the helper
+remains stale. Confirm the failure did not advance the checkpoint.
+
+For recoverable `RUNNING` rows with the original deterministic fixture intact,
+process them one at a time in original start-time order. Use the same IDs,
+adapter data, scope, and budget identity, with failure injection disabled.
+
+```python
+run_ingestion(original_adapter, original_config, run_id=original_run_id,
+              run_mode="RECOVERY")
+```
+
+Before proceeding to the second run, confirm the first completed with no
+critical Bronze DQ failure, no duplicate Bronze versions, observations, or
+rejections, no additional charge for completed requests, and no checkpoint
+regression. A newer checkpoint that already covers the window stays in place.
+Save the post-recovery counts and the helper's winning hash, run ID, timestamp,
+and position for the affected keys. Repeat the checks for the second run. Stop
+for review if either run is terminal, its fixture cannot be reproduced, its
+durable state differs from the execution evidence, or a retry fails. Existing
+run rows and evidence stay in place.

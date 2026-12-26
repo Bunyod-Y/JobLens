@@ -32,7 +32,7 @@ All writes resolve through config.settings (ENVIRONMENT=test -> joblens.test.*).
 
 from pyspark.sql import SparkSession, functions as F
 
-from data_platform.bronze.timeline import events_at, expected_status, position, references
+from data_platform.bronze.timeline import events_at, expected_status, references
 from data_platform.shared import metadata_reader as md
 
 
@@ -84,14 +84,20 @@ def persist_bronze_versions(classified_df, run_id: str, source: str, ingested_at
     return {"attempted": attempted, "inserted": after - before, "present_for_run": after}
 
 
+def _helper_update_guard() -> str:
+    """Compare scalar fields in canonical order with nulls below known values."""
+    # Only an exact position tie can fall through to hash repair.
+    guard = "NOT (src.latest_payload_hash <=> tgt.latest_payload_hash)"
+    for field in ("latest_bronze_run_id", "latest_observation_order", "latest_ingested_at"):
+        src, tgt = f"src.{field}", f"tgt.{field}"
+        newer = f"({src} IS NOT NULL AND ({tgt} IS NULL OR {src} > {tgt}))"
+        guard = f"({newer} OR (({src} <=> {tgt}) AND {guard}))"
+    return guard
+
+
 def merge_helper(view: str, *, rebuild=False):
     """All paths consume the same columns. Only rebuild may rewind or remove orphans."""
-    src = position("src", helper=True)
-    tgt = position("tgt", helper=True)
-    guard = (f"{src} > {tgt} OR ({src} = {tgt} AND "
-             "src.latest_payload_hash <> tgt.latest_payload_hash)")
-    if rebuild:
-        guard = "true"
+    guard = "true" if rebuild else _helper_update_guard()
     delete = "WHEN NOT MATCHED BY SOURCE THEN DELETE" if rebuild else ""
     _spark().sql(
         f"MERGE INTO {helper_table()} AS tgt USING {view} AS src "
