@@ -32,7 +32,7 @@ from data_platform.quality import bronze_checks as checks
 from data_platform.shared import metadata_reader as metadata
 
 
-class LocalReview(unittest.TestCase):
+class LocalSparkCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         scratch = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -86,6 +86,16 @@ class LocalReview(unittest.TestCase):
             AS v(run_id,ts,pos,payload_hash)
         """)
 
+    def matched_guard(self, sql, source_view):
+        # Run the actual generated conditional expression as a read-only Spark query.
+        guard = re.search(r"WHEN MATCHED AND (.*?)THEN UPDATE", sql, re.S)[1]
+        return self.spark.sql(f"""
+            SELECT ({guard}) AS allowed
+            FROM {source_view} src CROSS JOIN latest_payload_hash tgt
+        """).first().allowed
+
+
+class LocalReview(LocalSparkCase):
     def test_r01_quarantine_handoff(self):
         """Two identical rejects are counted but no per-occurrence evidence reaches a writer."""
         self.view("adzuna_jobs", "SELECT 'run1' run_id, parse_json('{}') payload WHERE false")
@@ -207,14 +217,6 @@ class LocalReview(unittest.TestCase):
             result = checks.br_dq_06_observations_reference_durable("middle")
             self.assertEqual(result["status"], expected)
             print(f"R06 DQ: unchanged A, helper {latest}, {expected}")
-
-    def matched_guard(self, sql, source_view):
-        # Run the actual generated conditional expression as a read-only Spark query.
-        guard = re.search(r"WHEN MATCHED AND (.*?)THEN UPDATE", sql, re.S)[1]
-        return self.spark.sql(f"""
-            SELECT ({guard}) AS allowed
-            FROM {source_view} src CROSS JOIN latest_payload_hash tgt
-        """).first().allowed
 
     def test_r07_rebuild_and_update_disagree(self):
         """Normal and targeted update guards skip the deterministic rebuild winner."""

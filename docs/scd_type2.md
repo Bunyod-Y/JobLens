@@ -36,7 +36,10 @@ no-op for history (same hash, no new version) and only refreshes
 
 ## Version construction (`build_versions`)
 
-Per `posting_key`, over events sorted canonically:
+For each posting and exact `ingested_at`, Silver keeps the event with the
+greatest `(observation_order, run_id)` for interval construction. All source
+events remain in Bronze. Silver then compares the surviving events across
+timestamps:
 
 1. `prev_hash = lag(business_hash)`.
 2. A **new version opens** when `prev_hash IS NULL` (first event) or

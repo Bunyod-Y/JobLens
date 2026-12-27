@@ -489,12 +489,12 @@ def sl24():
     fx.ingest(IDENT, [fx.silv(900)], name="silver_batch_u")
     res = ssvc.run_silver_processing(fx.silver_config())
     r = cur(900)
-    ok = (res.get("no_new_events") is True and hcount(900) == 1
+    ok = (not res.get("checkpoint", {}).get("advanced") and hcount(900) == 1
           and r and r["business_hash"] == R["bh_900"]
           and res["status"] == "SUCCESS")
     record("SL-24", "PASS" if ok else "FAIL",
-           "identical payload -> no new Bronze version, no Silver change",
-           f"no_new_events={res.get('no_new_events')}, history={hcount(900)}, "
+           "identical payload -> unchanged history, business hash and watermark",
+           f"checkpoint={res.get('checkpoint')}, history={hcount(900)}, "
            f"hash_stable={r and r['business_hash'] == R['bh_900']}",
            "Bronze change detection stops technical churn before Silver")
 

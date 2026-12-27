@@ -338,10 +338,10 @@ def meta_19():
 
 def meta_20():
     check_raises("META-20", "invalid pipeline status rejected by CHECK constraint", lambda: q(
-        f"INSERT INTO {TEST('pipeline_runs')} VALUES ("
-        f"'bad-status-run', 'x', 'test', 'MANUAL', 'adzuna', 'GB', 'data_engineer', "
-        f"'adzuna:GB:data_engineer', 'EXPLODED', NULL, NULL, NULL, NULL, NULL, NULL, NULL, "
-        f"NULL, NULL, NULL, NULL, NULL, NULL, NULL, timestamp('{NOW_S}'), timestamp('{NOW_S}'))"))
+        f"INSERT INTO {TEST('pipeline_runs')} "
+        f"(run_id, pipeline_name, environment, run_mode, status, created_at, updated_at) "
+        f"VALUES ('bad-status-run', 'x', 'test', 'MANUAL', 'EXPLODED', "
+        f"timestamp('{NOW_S}'), timestamp('{NOW_S}'))"))
 
 
 def meta_21():

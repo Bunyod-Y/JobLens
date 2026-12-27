@@ -169,11 +169,11 @@ COMMENT 'Current posting-to-skill relationships per dictionary version. Grain: o
 -- ============================================================================
 -- TABLE 04 - quarantine.rejected_postings (rejection evidence)
 -- Grain: one row per rejected record occurrence, idempotently keyed by
---   rejection_id = run_id#payload_hash (deterministic; a replayed run never
+--   Silver rejection_id = run_id#payload_hash (a replayed run never
 --   duplicates a rejection).
 -- References Bronze by (run_id, payload_hash) when the record WAS persisted
 --   (bronze_reference populated); identity-less records that were never
---   persisted keep their evidence payload_hash with bronze_reference NULL - no
+--   persisted use run_id#payload_hash#observation_order with bronze_reference NULL - no
 --   fabricated Bronze references.
 -- Rejection reasons (fixed taxonomy): MISSING_SOURCE_ID, MISSING_TITLE,
 --   INVALID_COUNTRY, INVALID_POSTING_IDENTITY, UNRESOLVABLE_DUPLICATE,
@@ -183,7 +183,7 @@ COMMENT 'Current posting-to-skill relationships per dictionary version. Grain: o
 --   duplicate UNRESOLVED rejections). Rejections are evidence, not payloads.
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS joblens.quarantine.rejected_postings (
-  rejection_id STRING NOT NULL COMMENT 'Deterministic id run_id#payload_hash - MERGE key, replay-idempotent.',
+  rejection_id STRING NOT NULL COMMENT 'Replay-idempotent MERGE key. Silver uses run_id#payload_hash. Pre-Bronze evidence adds #observation_order.',
   run_id STRING NOT NULL COMMENT 'Bronze ingestion run in which the rejection was observed.',
   source STRING NOT NULL COMMENT 'Source identifier of the rejected record.',
   posting_key STRING COMMENT 'Business identity when derivable; NULL for identity-less records.',
@@ -197,7 +197,7 @@ CREATE TABLE IF NOT EXISTS joblens.quarantine.rejected_postings (
   resolution_status STRING NOT NULL COMMENT 'UNRESOLVED | RESOLVED (a later valid version of the same posting resolves it).',
   resolved_at TIMESTAMP COMMENT 'UTC time the rejection was resolved; NULL while UNRESOLVED.'
 )
-COMMENT 'Rejected posting records with durable evidence. Grain: one row per rejected record occurrence keyed run_id#payload_hash. References Bronze rows without copying payloads; identity-less never-persisted records keep their evidence hash with a NULL Bronze reference; resolution flips to RESOLVED when a later valid version of the same posting is accepted. Empty in production until live ingestion is approved.';
+COMMENT 'Rejected posting records with durable evidence. Grain: one row per rejected Bronze version or pre-Bronze rejection occurrence, keyed by rejection_id. References Bronze rows without copying payloads; identity-less never-persisted records keep their evidence hash with a NULL Bronze reference; resolution flips to RESOLVED when a later valid version of the same posting is accepted. Empty in production until live ingestion is approved.';
 
 -- ============================================================================
 -- CONSTRAINTS SECTION (ALTER ADD; re-application is a DELTA_CONSTRAINT_ALREADY_EXISTS no-op)

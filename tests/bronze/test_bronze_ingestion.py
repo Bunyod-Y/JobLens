@@ -289,8 +289,15 @@ def br13():
     r = run_flow("de_noid", MAIN, fixtures.scenario(p, name="missing_id"))
     dq2 = spark.sql(f"SELECT result_status, severity FROM {DQT} WHERE run_id = '{r['run_id']}' "
                     "AND check_id = 'BR-DQ-02'").collect()
+    digest = phash(p[1])
+    evidence = cnt(md.table("quarantine", "rejected_postings"),
+                   f"run_id = '{r['run_id']}' AND rejection_id = '{r['run_id']}#{digest}#1' "
+                   f"AND bronze_payload_hash = '{digest}' AND bronze_reference IS NULL "
+                   "AND posting_key IS NULL AND source_job_id IS NULL "
+                   "AND rejection_reason = 'MISSING_SOURCE_ID' "
+                   "AND array_contains(failed_rule_ids, 'BR-DQ-02')")
     ok = (r["status"] == "SUCCESS" and cnt(BRONZE, f"run_id = '{r['run_id']}'") == 2
-          and r["metrics"]["records_quarantined"] == 1
+          and r["metrics"]["records_quarantined"] == 1 and evidence == 1
           and dq2 and dq2[0]["result_status"] == "PASS"
           and dq2[0]["severity"] == "WARNING"
           and cnt(DQT, f"run_id = '{r['run_id']}' AND check_id = 'BR-DQ-02' "
@@ -302,9 +309,7 @@ def br13():
            f"quarantined={r['metrics']['records_quarantined']} "
            f"dq02={dq2[0]['result_status']}/{dq2[0]['severity'] if dq2 else 'none'} "
            f"dq02_failed_count={dq2[0]['result_status'] == 'PASS' and dq2[0]['severity'] == 'WARNING' if dq2 else False}",
-           "strategy: identity-less records cannot join incremental state; evidence hash kept; "
-           "quarantine routing lands at Silver (Phase 5+); result_status stays in the "
-           "Phase 3 enum (PASS/FAIL/SKIPPED/ERROR), severity carries the WARNING")
+           f"verified pre-Bronze rejection rows={evidence}, no invented Bronze reference")
 
 
 def br14():

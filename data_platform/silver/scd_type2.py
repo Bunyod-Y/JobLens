@@ -18,6 +18,8 @@ BUSINESS HASH vs PAYLOAD HASH (deliberate separation):
 VERSION CONSTRUCTION (per-key authoritative, late-arrival safe):
   * Canonical event order: (ingested_at, observation_order, run_id) - the same
     order the Bronze recency guard uses.
+  * Per posting and timestamp, only the greatest event by that order can
+    start a version. The original Bronze events are still retained.
   * A version STARTS at the first event of a posting, and at every event whose
     business_hash differs from the previous event's (in canonical order).
     Consecutive identical business_hash events never create versions.
@@ -65,13 +67,17 @@ def with_business_hash(events_df: DataFrame) -> DataFrame:
 
 
 _VERSION_SQL = """
-WITH ordered AS (
+WITH ranked AS (
   SELECT *,
-         row_number() OVER (PARTITION BY posting_key
-             ORDER BY ingested_at, observation_order, run_id) AS event_seq,
+         row_number() OVER (PARTITION BY posting_key, ingested_at
+             ORDER BY observation_order DESC NULLS LAST, run_id DESC) AS time_rank
+  FROM jl_scd_events
+),
+ordered AS (
+  SELECT *,
          lag(business_hash) OVER (PARTITION BY posting_key
              ORDER BY ingested_at, observation_order, run_id) AS prev_hash
-  FROM jl_scd_events
+  FROM ranked WHERE time_rank = 1
 ),
 starts AS (
   SELECT * FROM ordered
