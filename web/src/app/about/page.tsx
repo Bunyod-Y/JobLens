@@ -7,7 +7,7 @@ export default function About() {
   return (
     <div className="shell content-page">
       <h1>About JobLens</h1>
-      <p className="page-intro">JobLens is a data engineering portfolio project by Bunyod Yoqubov. It helps people explore data roles by country and skill and find the original job postings.</p>
+      <p className="page-intro">JobLens is an open-source data engineering project by Bunyod Yoqubov. It helps people explore data roles by country and skill and find the original job postings.</p>
       <section className="prose-section">
         <h2>Planned coverage</h2>
         <p>The first pilot is planned for Data Engineer roles in the United Kingdom. Live coverage depends on permission to publish the source listings.</p>
