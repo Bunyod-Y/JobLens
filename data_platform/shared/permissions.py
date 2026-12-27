@@ -7,7 +7,7 @@ Evaluation rules (blueprint v1.0):
   * Unknown permission   = DENIED (not in PERMISSION_TYPES)
   * Expired permission   = DENIED (effective_to passed)
   * Revoked permission   = DENIED (an active REVOKED record dominates)
-  * Conflicting records   = DENIED (more than one overlapping APPROVED interval)
+  * Conflicting records   = DENIED (multiple active rows of any status)
   * Approval without evidence_reference = DENIED (evidence is mandatory)
 Overlapping APPROVED intervals for the same (source, permission_type) are a data-quality
 violation by construction; they DENY rather than guess.
@@ -62,77 +62,76 @@ GRANTED = "GRANTED"
 DENIED = "DENIED"
 
 
+def epoch_micros(at: datetime) -> int:
+    """Naive timestamps follow the repository UTC convention, never local time."""
+    instant = (at.replace(tzinfo=timezone.utc) if at.utcoffset() is None
+               else at.astimezone(timezone.utc))
+    delta = instant - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
 def evaluate_source_permission(source_id: str, permission_type: str,
                                at: datetime = None) -> dict:
-    """Evaluate one permission scope at a point in time (default: now, UTC).
+    """Resolve one source right across its entire history at [from, to).
 
-    Returns {decision, reason, permission_status, permission_id}. The decision is
-    GRANTED only when every fail-closed rule passes.
+    Keep legacy decision fields. Record the evaluated instant, applicable
+    IDs and versions, and the winning interval without disclosing evidence text.
     """
-    at = at or datetime.now(timezone.utc)
-    at_naive = at.astimezone(timezone.utc).replace(tzinfo=None)
+    instant = epoch_micros(datetime.now(timezone.utc) if at is None else at)
+    decision = dict(source_id=source_id, permission_type=permission_type,
+                    evaluated_at_us=instant, decision=DENIED, permission_id=None,
+                    permission_version=None, permission_status=None,
+                    effective_from_us=None, effective_to_us=None, active_records=[])
 
-    if permission_type not in PERMISSION_TYPES:
-        return {"decision": DENIED, "reason": f"unknown permission type {permission_type!r}",
-                "permission_status": None, "permission_id": None}
+    def deny(reason, status=None):
+        return dict(decision, reason=reason, permission_status=status)
+
+    if permission_type not in PERMISSION_TYPES or not isinstance(source_id, str) or not source_id.strip():
+        return deny("unknown permission type or missing source")
 
     rows = _spark().sql(
-        f"SELECT permission_id, permission_status, effective_from, effective_to, "
-        f"evidence_reference FROM {_table('source_permissions')} "
-        f"WHERE source_id = '{_esc(source_id)}' "
-        f"AND permission_type = '{_esc(permission_type)}' LIMIT 10"
+        f"SELECT permission_id, permission_version, permission_status, evidence_reference, "
+        f"unix_micros(effective_from) AS effective_from_us, "
+        f"unix_micros(effective_to) AS effective_to_us FROM {_table('source_permissions')} "
+        "WHERE source_id = :source AND permission_type = :right",
+        args={"source": source_id, "right": permission_type}
     ).collect()
     if not rows:
-        return {"decision": DENIED, "reason": "no permission record (missing = denied)",
-                "permission_status": None, "permission_id": None}
+        return deny("no permission record (missing = denied)")
 
-    def active(r):
-        if r["effective_to"] is not None:
-            return r["effective_from"] <= at_naive < r["effective_to"]
-        return r["effective_from"] <= at_naive
+    active = []
+    expired = False
+    for row in rows:
+        start, end = row["effective_from_us"], row["effective_to_us"]
+        if start is None or (end is not None and end < start):
+            return deny("invalid permission interval")
+        if end is not None and end <= instant:
+            expired |= row["permission_status"] == "APPROVED"
+        elif start <= instant:
+            active.append(row)
 
-    active_rows = [r for r in rows if active(r)]
-
-    # 1. An active REVOKED record dominates everything in its window.
-    if any(r["permission_status"] == "REVOKED" for r in active_rows):
-        return {"decision": DENIED, "reason": "active REVOKED record",
-                "permission_status": "REVOKED", "permission_id": None}
-
-    # 2. Multiple overlapping APPROVED intervals = conflict = denied.
-    approved = [r for r in active_rows if r["permission_status"] == "APPROVED"]
-    if len(approved) > 1:
-        return {"decision": DENIED, "reason": "conflicting overlapping APPROVED records",
-                "permission_status": "APPROVED", "permission_id": None}
-
-    if len(approved) == 1:
-        rec = approved[0]
-        # 3. Approved but expired at evaluation time cannot happen (active filter), yet
-        # keep the expiry check explicit for clarity and future direct calls.
-        if rec["effective_to"] is not None and rec["effective_to"] <= at_naive:
-            return {"decision": DENIED, "reason": "permission expired",
-                    "permission_status": "APPROVED", "permission_id": rec["permission_id"]}
-        # 4. Approval evidence is mandatory - never fabricate it.
-        if not rec["evidence_reference"]:
-            return {"decision": DENIED, "reason": "APPROVED without evidence_reference",
-                    "permission_status": "APPROVED", "permission_id": rec["permission_id"]}
-        return {"decision": GRANTED, "reason": "active APPROVED with evidence",
-                "permission_status": "APPROVED", "permission_id": rec["permission_id"]}
-
-    # 5. No active approved record: classify precisely for observability.
-    any_approved_expired = any(
-        r["permission_status"] == "APPROVED" and not active(r) for r in rows
-    )
-    if any_approved_expired:
-        reason = "no APPROVED record active at evaluation time (expired or not yet effective)"
-    elif any(r["permission_status"] == "DENIED" for r in active_rows):
-        reason = "active DENIED record"
-    elif any(r["permission_status"] == "PENDING" for r in active_rows):
-        reason = "permission still PENDING (not approved)"
-    else:
-        reason = "no APPROVED record active at evaluation time"
-    return {"decision": DENIED, "reason": reason,
-            "permission_status": (active_rows or rows)[0]["permission_status"],
-            "permission_id": None}
+    decision["active_records"] = sorted(
+        (dict(permission_id=r["permission_id"], permission_version=r["permission_version"],
+              permission_status=r["permission_status"]) for r in active),
+        key=lambda r: (str(r["permission_id"]), str(r["permission_version"]), str(r["permission_status"])))
+    if any(r["permission_status"] == "REVOKED" for r in active):
+        return deny("active REVOKED record", "REVOKED")
+    if len(active) > 1:
+        return deny("conflicting active permission records")
+    if not active:
+        return deny("approval expired" if expired else "no active permission (possibly future)")
+    row = active[0]
+    status = row["permission_status"]
+    if status != "APPROVED":
+        return deny("approval expired" if expired else "active permission is not APPROVED", status)
+    if not (row["evidence_reference"] or "").strip():
+        return deny("APPROVED without evidence_reference", status)
+    if not (row["permission_id"] or "").strip() or not row["permission_version"] or row["permission_version"] < 1:
+        return deny("missing permission identity or version", status)
+    return dict(decision, decision=GRANTED, reason="active APPROVED with evidence",
+                permission_status=status, permission_id=row["permission_id"],
+                permission_version=row["permission_version"],
+                effective_from_us=row["effective_from_us"], effective_to_us=row["effective_to_us"])
 
 
 def evaluate_request_budget(source_id: str, needed: int = 1) -> dict:
