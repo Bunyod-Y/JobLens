@@ -38,6 +38,13 @@ kept in Silver, excluded from Gold by scope).
 
 from pyspark.sql import DataFrame, SparkSession
 
+from data_platform.shared import metadata_reader as md
+
+
+def _utc_ts(value) -> str:
+    """UTC-exact SQL literal independent of Spark session timezone."""
+    return f"timestamp_micros({md._epoch_micros(md._normalize_reference_time(value))})"
+
 
 def _spark() -> SparkSession:
     return SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
@@ -107,7 +114,7 @@ SELECT
   observation_order AS effective_observation_order,
   {transformation_version} AS transformation_version,
   {dictionary_version} AS dictionary_version,
-  timestamp('{processed_at}') AS processed_at,
+  {processed_at_sql} AS processed_at,
   CASE WHEN role_id IS NULL THEN 'OUT_OF_SCOPE' ELSE 'ACTIVE' END AS record_status,
   original_url, published_at,
   coalesce(quality_flags, cast(array() AS array<string>)) AS quality_flags
@@ -129,7 +136,7 @@ def build_versions(valid_events_df: DataFrame, transformation_version: int,
     return _spark().sql(_VERSION_SQL.format(
         transformation_version=int(transformation_version),
         dictionary_version=int(dictionary_version),
-        processed_at=processed_at))
+        processed_at_sql=_utc_ts(processed_at)))
 
 
 _CURRENT_SQL = """
@@ -168,7 +175,7 @@ SELECT
   c.business_hash,
   {transformation_version} AS transformation_version,
   {dictionary_version} AS dictionary_version,
-  timestamp('{processed_at}') AS processed_at,
+  {processed_at_sql} AS processed_at,
   c.quality_flags,
   c.record_status
 FROM cur c
@@ -192,4 +199,4 @@ def build_current(versions_df: DataFrame, valid_events_df: DataFrame,
     return _spark().sql(_CURRENT_SQL.format(
         transformation_version=int(transformation_version),
         dictionary_version=int(dictionary_version),
-        processed_at=processed_at))
+        processed_at_sql=_utc_ts(processed_at)))

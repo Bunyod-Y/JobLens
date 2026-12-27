@@ -27,6 +27,11 @@ from pyspark.sql import DataFrame, SparkSession
 from data_platform.shared import metadata_reader as md
 
 
+def _utc_ts(value) -> str:
+    """UTC-exact SQL literal independent of Spark session timezone."""
+    return f"timestamp_micros({md._epoch_micros(md._normalize_reference_time(value))})"
+
+
 def _spark() -> SparkSession:
     return SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
 
@@ -138,8 +143,8 @@ def merge_skills(skills_df: DataFrame, affected_keys_df: DataFrame,
     _spark().sql(f"""
         SELECT n.posting_key, n.skill_id, n.dictionary_version,
                n.matched_aliases,
-               coalesce(x.detected_at, timestamp('{detected_at}')) AS detected_at,
-               timestamp('{updated_at}') AS updated_at
+               coalesce(x.detected_at, {_utc_ts(detected_at)}) AS detected_at,
+               {_utc_ts(updated_at)} AS updated_at
         FROM jl_silver_skill_new n
         LEFT JOIN {t} x
           ON x.posting_key = n.posting_key AND x.skill_id = n.skill_id
