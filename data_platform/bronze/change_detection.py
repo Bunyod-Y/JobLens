@@ -3,7 +3,7 @@
 Pipeline:
   1. extract_batch: classify raw response records into
        eligible   - records with a usable source identity (payload.id present,
-                   non-empty, stringable)
+                   nonblank string or integer, never boolean)
        rejected    - records missing identity (BR-DQ-02 evidence; NEVER silently
                    discarded: counted, hashed for evidence, excluded from Bronze)
   2. build_incoming_df: eligible records -> bounded Spark DataFrame with explicit
@@ -25,15 +25,15 @@ Pipeline:
        no helper row        -> NEW
        hash equal           -> UNCHANGED (no Bronze rewrite, no helper rewrite)
        hash differs         -> CHANGED
-     The incoming batch is small (page-bounded) and broadcast; the helper table is
-     scanned once per run (no full Bronze scan - Bronze is only touched by the
-     writers and reconciliation).
+     Recovery compares the page-bounded winners with the strict predecessor
+     in authoritative Bronze history instead of the current helper.
 """
 
 from pyspark.sql import SparkSession, DataFrame, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import StructType, StructField, StringType, IntegerType
 
+from data_platform.bronze.timeline import events_at, references
 from data_platform.bronze.payload_hash import payload_hash, original_json
 
 
@@ -46,7 +46,7 @@ def extract_batch(raw_records, source_id: str, country_code: str, request_id: st
                   observation_order_start: int, context_base: dict = None):
     """Split response records into eligible/rejected and compute hashes.
 
-    observation_order is assigned by source position: start + index (1-based within
+    observation_order is assigned by source position: start + index (zero-based within
     the response stream of the run), making ordering deterministic and replay-stable.
     context_base carries the request-level safe context (scope_id, role_alias, page,
     page_size, lookback_days); the per-record request_context additionally embeds
@@ -59,14 +59,14 @@ def extract_batch(raw_records, source_id: str, country_code: str, request_id: st
         order = observation_order_start + idx
         if not isinstance(rec, dict):
             rejected.append({"reason": "NOT_AN_OBJECT", "observation_order": order,
-                             "payload_hash": payload_hash(rec),
-                             "payload_preview": original_json(rec)[:200]})
+                             "payload_hash": payload_hash(rec)})
             continue
         raw_id = rec.get("id")
-        if raw_id is None or raw_id == "" or isinstance(raw_id, (dict, list)):
+        # Validate before coercion: bool subclasses int, and text IDs are opaque.
+        # Strip only for the blank check. Keep leading zeros and original spelling.
+        if not (type(raw_id) is int or (isinstance(raw_id, str) and raw_id.strip())):
             rejected.append({"reason": "MISSING_SOURCE_IDENTITY", "observation_order": order,
-                             "payload_hash": payload_hash(rec),
-                             "payload_preview": original_json(rec)[:200]})
+                             "payload_hash": payload_hash(rec)})
             continue
         source_job_id = str(raw_id)
         context = dict(context_base)
@@ -124,22 +124,23 @@ def resolve_conflicts(incoming_df: DataFrame):
     return winners, conflicts
 
 
-def classify(winners_df: DataFrame, helper_table: str):
-    """Left-join winners against the latest-hash helper; add classification column.
-
-    Result contains exactly the incoming postings of this run. Broadcast: winners is
-    page-bounded (<= 50 rows per page, small number of pages) - the broadcast hint is
-    justified by construction, not forced for taste. The helper side is scanned once;
-    bronze.adzuna_jobs itself is NOT scanned (only the writers and reconciliation
-    touch Bronze).
-    """
-    helper = SparkSession.getActiveSession().table(helper_table).select(
-        "posting_key", "latest_payload_hash")
-    joined = (F.broadcast(winners_df).join(helper, "posting_key", "left")
-                   .withColumn(
-                       "classification",
-                       F.when(F.col("latest_payload_hash").isNull(), F.lit("NEW"))
-                        .when(F.col("latest_payload_hash") == F.col("payload_hash"),
-                              F.lit("UNCHANGED"))
-                        .otherwise(F.lit("CHANGED"))))
-    return joined
+def classify(winners_df: DataFrame, helper_table: str, *, run_id=None, ingested_at=None):
+    """Use the helper for fresh runs, or the strict predecessor for historical replay."""
+    spark = SparkSession.getActiveSession()
+    if run_id is None and ingested_at is None:
+        helper = spark.table(helper_table).select("posting_key", "latest_payload_hash")
+        joined = winners_df.join(helper, "posting_key", "left")
+    else:
+        if run_id is None or ingested_at is None:
+            raise ValueError("Recovery requires the original run id and timestamp")
+        history = references(spark, events_at(winners_df, run_id, ingested_at))
+        joined = winners_df.join(history, "posting_key").withColumnRenamed(
+            "previous_hash", "latest_payload_hash")
+        # A changed response cannot overwrite or append to this run's existing version.
+        if not joined.filter("invalid_lineage OR own_hash <> payload_hash").isEmpty():
+            raise ValueError("Recovery conflicts with durable Bronze lineage")
+    return joined.withColumn(
+        "classification",
+        F.when(F.col("latest_payload_hash").isNull(), "NEW")
+         .when(F.col("latest_payload_hash") == F.col("payload_hash"), "UNCHANGED")
+         .otherwise("CHANGED"))

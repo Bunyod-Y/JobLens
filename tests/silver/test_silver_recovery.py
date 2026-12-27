@@ -203,17 +203,17 @@ def sl38():
           and o1["res"]["status"] == "SUCCESS"
           and o1["res"].get("checkpoint", {}).get("advanced") is True
           and o2["res"]["status"] == "SUCCESS"
-          and o2["res"].get("no_new_events") is True
+          and o2["res"].get("checkpoint", {}).get("advanced") is False
           and _converged(967) and _converged(968)
           and dq_pass(o1["run_id"]) == 14 and dq_pass(o2["run_id"]) == 14)
     record("SL-38", "PASS" if ok else "FAIL",
-           "S-F07 recovery reprocesses to advance; S-F08 recovery confirms via "
-           "no_new_events; both converge with 14 DQ PASS",
+           "S-F07 recovery advances the checkpoint; S-F08 replays the boundary "
+           "without advancing; both converge with 14 DQ PASS",
            f"S-F07: rec={o1['res']['status']}, "
            f"adv={o1['res'].get('checkpoint', {}).get('advanced')}, "
            f"conv={_converged(967)} | "
            f"S-F08: rec={o2['res']['status']}, "
-           f"no_new={o2['res'].get('no_new_events')}, conv={_converged(968)}",
+           f"adv={o2['res'].get('checkpoint', {}).get('advanced')}, conv={_converged(968)}",
            "monotonic watermark: S-F08 recovery never re-advances or duplicates")
 
 
