@@ -70,3 +70,21 @@ def reconcile(name, candidate, persisted):
     if persisted.where(rules[name]).take(1):
         return False
     return not (candidate.exceptAll(persisted).take(1) or persisted.exceptAll(candidate).take(1))
+
+
+def display_membership(cards, facets):
+    """Derive expected membership from displayable cards alone."""
+    expected = cards.selectExpr(
+        "row_id", "stack(3, 'role', role_id, 'country', country, 'mode', mode) AS (facet, value)"
+    ).where("value IS NOT NULL").unionByName(
+        cards.selectExpr("row_id", "'skill' AS facet", "explode(skill_ids) AS value"))
+    actual = facets.selectExpr("explode(row_ids) AS row_id", "facet", "value")
+    return not (expected.exceptAll(actual).take(1) or actual.exceptAll(expected).take(1))
+
+
+def salary_cohorts(valid, stats):
+    """Reconcile the salary subset by segment, including suppressed samples."""
+    groups = ["salary_currency", "salary_period", "salary_is_predicted"]
+    expected = valid.groupBy(*groups).agg(F.countDistinct("posting_key").alias("n"))
+    actual = stats.select(*groups, "valid_observation_count")
+    return not (expected.exceptAll(actual).take(1) or actual.exceptAll(expected).take(1))

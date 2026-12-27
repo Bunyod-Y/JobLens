@@ -9,13 +9,11 @@ Adapts independent QA fixtures and assertions to Codex's published interfaces:
   - metadata.gold_build_inputs
 
 Does NOT import production transformations into reference_oracle.py.
-Integration tests that require merged data_platform.gold + JDK 21 skip cleanly
-with explicit PENDING INTEGRATION reasons (never marked PASS).
+Integration checks require the combined checkout.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -29,13 +27,6 @@ if str(REPO) not in sys.path:
 
 from tests.gold.qa import fixtures as fx
 from tests.gold.qa import reference_oracle as oracle
-
-
-def _gold_core_available() -> bool:
-    try:
-        return importlib.util.find_spec("data_platform.gold.context") is not None
-    except ModuleNotFoundError:
-        return False
 
 
 class DeferredFindingsContractTests(unittest.TestCase):
@@ -90,10 +81,6 @@ class DeferredFindingsContractTests(unittest.TestCase):
 class CodexInterfaceBindingTests(unittest.TestCase):
     """Executable when data_platform.gold is on sys.path (e.g. merged or PYTHONPATH)."""
 
-    @unittest.skipUnless(
-        _gold_core_available(),
-        "PENDING INTEGRATION: data_platform.gold not yet merged into feature/phase-6-gold-qa",
-    )
     def test_build_spec_binding_and_validation(self):
         from data_platform.gold.context import BuildSpec, snapshot_id
 
@@ -156,10 +143,6 @@ class CodexInterfaceBindingTests(unittest.TestCase):
                 snapshot_id="gold_conflicting",
             ).bind(run_id)
 
-    @unittest.skipUnless(
-        _gold_core_available(),
-        "PENDING INTEGRATION: data_platform.gold not yet merged into feature/phase-6-gold-qa",
-    )
     def test_build_gold_and_is_gold_ready_signatures(self):
         import inspect
         from data_platform.gold import gold_service
@@ -169,6 +152,12 @@ class CodexInterfaceBindingTests(unittest.TestCase):
         self.assertIsNone(sig_build.parameters["spec"].default)
         sig_ready = inspect.signature(gold_service.is_gold_ready)
         self.assertEqual(list(sig_ready.parameters), ["run_id"])
+        # Exercise both real entry points without allowing any storage access.
+        from unittest.mock import patch
+        with patch.object(gold_service.inputs.settings, "ALLOW_PUBLICATION", True):
+            with self.assertRaisesRegex(ValueError, "isolated"):
+                gold_service.build_gold(str(uuid4()))
+            self.assertFalse(gold_service.is_gold_ready(str(uuid4())))
 
 
 if __name__ == "__main__":

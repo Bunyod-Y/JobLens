@@ -89,8 +89,14 @@ class SparkRuntimeGoldQATests(unittest.TestCase):
         try:
             self.spark.conf.set("spark.sql.session.timeZone", "Asia/Tashkent")
             d_local = self.spark.sql(f"SELECT to_date(timestamp_micros({epoch_us})) AS d").first()["d"]
-            d_utc = self.spark.sql(
-                f"SELECT to_date(from_utc_timestamp(timestamp_micros({epoch_us}), 'UTC')) AS d"
+            # A UTC-to-UTC conversion is an identity. A local date cast
+            # still uses the session timezone. Exercise the actual Gold gate.
+            from data_platform.gold.gold_service import _session
+            with self.assertRaisesRegex(ValueError, "UTC"):
+                _session()
+            self.spark.conf.set("spark.sql.session.timeZone", "UTC")
+            d_utc = _session().sql(
+                f"SELECT to_date(timestamp_micros({epoch_us})) AS d"
             ).first()["d"]
             self.assertEqual(str(d_local), "2026-06-09")
             self.assertEqual(str(d_utc), "2026-06-08")

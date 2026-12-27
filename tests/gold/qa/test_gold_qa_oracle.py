@@ -4,12 +4,10 @@ Validates the Driver-approved Gold analytical policies, synthetic fixtures F1-F7
 mathematical invariants (GL-DQ-01..18), production safety config floors, and
 public-snapshot-v1 JSON Schema draft-07 contract compatibility (no exporter!).
 
-IMPORTANT: These tests validate the INDEPENDENT QA REFERENCE ORACLE and fixtures,
-NOT Codex's unfinished data_platform/gold/* implementation. Integration tests
-against Codex's Gold core live in test_gold_core_pending_integration.py and are
-marked PENDING INTEGRATION (skipped, never reported as PASS).
+These checks validate only the independent reference oracle and fixtures.
+Executable implementation guards live in test_gold_core_pending_integration.py.
 
-Run from the repository root (D:\\JobLens-phase-6-gold-qa):
+Run from the integration repository root:
     python -B -m unittest tests.gold.qa.test_gold_qa_oracle -v
 """
 

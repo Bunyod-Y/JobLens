@@ -117,9 +117,12 @@ def _population(frames, spec, context):
 
 
 def _materialize(spark, run_id, spec, context, frames):
-    def persist(name, candidate):
+    def persist(name, candidate, cohort_check=None):
         actual = writer.write_snapshot(spark, run_id, name, candidate)
-        dq.record(spark, run_id, name, dq.reconcile(name, candidate, actual), actual.count())
+        valid = dq.reconcile(name, candidate, actual)
+        if valid and cohort_check is not None:
+            valid = cohort_check(actual)
+        dq.record(spark, run_id, name, valid, actual.count())
         return actual
 
     evidence = inputs.coverage_evidence(frames, spec, context["barrier"])
@@ -132,15 +135,22 @@ def _materialize(spark, run_id, spec, context, frames):
     ).join(population.select("posting_key"), "posting_key")
     require(not skills.join(skill_ids, "skill_id", "left_anti").take(1), "Stale skill evidence")
     cards = persist("job_explorer", ds.job_explorer(population, skills, spec))
-    persist("filter_options", ds.filter_options(cards, labels))
-    persist("homepage_metrics", ds.homepage_metrics(population, spec))
-    persist("skill_demand", ds.skill_demand(population, skills, skill_ids, spec))
+    persist("filter_options", ds.filter_options(cards, labels),
+            lambda output: dq.display_membership(cards, output))
+    received = population.select("posting_key").distinct().count()
+    period_count = ds._period(population, spec).select("posting_key").distinct().count()
+    persist("homepage_metrics", ds.homepage_metrics(population, spec),
+            lambda output: output.count() == 1 and output.first().posting_count == received)
+    persist("skill_demand", ds.skill_demand(population, skills, skill_ids, spec),
+            lambda output: not output.where(F.col("eligible_posting_count") != period_count).take(1))
     persist("market_trends", ds.market_trends(history, observations, spec, complete))
     unknown = ds.valid_salaries(population, spec).where("salary_is_predicted IS NULL").select(
         "posting_key").distinct().count()
     dq.record(spark, run_id, "salary_statistics", True, unknown, "GDQ-UNKNOWN-PREDICTION")
-    persist("salary_statistics", ds.salary_statistics(population, spec))
-    received, displayed = population.count(), cards.count()
+    valid = ds.valid_salaries(population, spec).where("salary_is_predicted IS NOT NULL")
+    persist("salary_statistics", ds.salary_statistics(population, spec),
+            lambda output: dq.salary_cohorts(valid, output))
+    displayed = cards.count()
     dq.record(spark, run_id, "job_explorer", True, received - displayed, "GDQ-DISPLAY-EXCLUSIONS")
     return received, displayed
 

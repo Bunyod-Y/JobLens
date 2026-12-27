@@ -40,7 +40,7 @@ GOLD_BUSINESS_TABLES = (
     "salary_statistics",
     "source_coverage",
 )
-GOLD_LINEAGE_TABLE = "snapshot_input_lineage"
+GOLD_LINEAGE_TABLE = "gold_build_inputs"
 
 ROW_ID_ORDER = ("published_at DESC", "posting_key ASC")
 MIN_SALARY_SAMPLE = 10

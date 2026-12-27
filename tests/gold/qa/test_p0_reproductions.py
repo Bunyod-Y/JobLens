@@ -1,14 +1,7 @@
-"""Deterministic reproduction tests for all six Phase 6B P0 findings.
+"""Integration guards plus V1 characterization evidence.
 
-Directly imports and exercises the UNMODIFIED production modules in
-data_platform/ without requiring a JVM or Databricks cluster, printing exact
-EXPECTED (approved policy) vs ACTUAL (current code) evidence for each finding.
-
-NOTE: These tests PASS when they faithfully reproduce each documented P0 defect.
-When upstream fixes are merged, invert/promote them to regression guards.
-
-Run from the repository root (D:\\JobLens-phase-6-gold-qa):
-    python -B -m unittest tests.gold.qa.test_p0_reproductions -v
+Original reproductions remain in the QA parent commit. P0-1, P0-2 and
+P0-4 document current Silver behavior only, including deferred limitations.
 """
 
 from __future__ import annotations
@@ -189,13 +182,13 @@ class P0FindingsReproductionTests(unittest.TestCase):
     # P0-3: salary_statistics grain in table_dictionary.md omits
     #       salary_period and salary_is_predicted
     # ------------------------------------------------------------------
-    def test_p0_03_salary_statistics_grain_omits_period_and_predicted(self):
+    def test_p0_03_salary_statistics_grain_separates_period_and_predicted(self):
         """Reproduces grain ambiguity & demonstrates pooling distortion on F2."""
         doc = (REPO / "docs" / "table_dictionary.md").read_text(encoding="utf-8")
         line = next(ln for ln in doc.splitlines() if "gold.salary_statistics" in ln)
-        self.assertIn("(period, country, role, currency)", line)
-        self.assertNotIn("salary_period", line)
-        self.assertNotIn("salary_is_predicted", line)
+        self.assertIn("period, country, role, currency, salary_period, salary_is_predicted", line)
+        self.assertIn("salary_period", line)
+        self.assertIn("salary_is_predicted", line)
 
         f2 = fixture_f2_salary()
         # Naive grain pooling (GBP annual advertised + predicted + NULL pred + GBP hourly!)
@@ -278,110 +271,46 @@ class P0FindingsReproductionTests(unittest.TestCase):
         self.assertEqual(len(overlaps), 9)
 
     # ------------------------------------------------------------------
-    # P0-5: permissions.py LIMIT 10 drops active REVOKED v11 row +
-    #       client-timezone naive timestamp comparison shift
-    # ------------------------------------------------------------------
-    def test_p0_05_permissions_limit_10_incorrectly_grants_revoked_source(self):
-        """CRITICAL: >10 permission versions with active REVOKED v11 -> current code returns GRANTED!"""
+    # P0-5: keep the independent inputs and reference verdict. Simulate
+    # the exact projected epoch columns, with parameterized source selection.
+    def _permission_result(self, source, rows, at):
+        from unittest.mock import Mock
+        def micros(dt):
+            if dt is None:
+                return None
+            delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+            return delta // timedelta(microseconds=1)
+
+        def query(sql, args):
+            self.assertNotIn("LIMIT", sql.upper())
+            for boundary in ("from", "to"):
+                self.assertIn(f"unix_micros(effective_{boundary})", sql)
+            self.assertEqual(args, {"source": source, "right": "INTERNAL_ANALYTICS"})
+            return _FakeDF([dict(r, effective_from_us=micros(r["effective_from"]),
+                                 effective_to_us=micros(r["effective_to"]))
+                            for r in rows if r["source_id"] == args["source"]
+                            and r["permission_type"] == args["right"]])
+        with patch.object(permissions, "_spark", return_value=Mock(sql=query)):
+            result = permissions.evaluate_source_permission(source, "INTERNAL_ANALYTICS", at)
+        expected = evaluate_permission_reference(rows, source, "INTERNAL_ANALYTICS", at)
+        self.assertEqual(expected["decision"], "DENIED")
+        self.assertEqual(result["decision"], expected["decision"])
+        self.assertIsNone(result["permission_id"])
+        return result
+
+    def test_p0_05_revocation_beyond_ten(self):
         f4 = fixture_f4_permissions()
-        perm_rows = f4["permissions"]
-        at_utc = f4["at_utc"]
-        captured_sql: list[str] = []
+        result = self._permission_result("pub_over_10_revoked", f4["permissions"], f4["at_utc"])
+        self.assertEqual(result["permission_status"], "REVOKED")
+        self.assertIn(11, [r["permission_version"] for r in result["active_records"]])
 
-        # Deterministic fake Spark enforcing SQL LIMIT 10 in storage/insertion order
-        # (matching non-ORDER-BY LIMIT 10 behavior in permissions.py line 85-90).
-        class _Limit10Spark:
-            def sql(self, stmt: str):
-                captured_sql.append(stmt)
-                src_m = re.search(r"source_id = '([^']+)'", stmt)
-                pt_m = re.search(r"permission_type = '([^']+)'", stmt)
-                lim_m = re.search(r"LIMIT\s+(\d+)", stmt)
-                filtered = [
-                    r for r in perm_rows
-                    if r["source_id"] == src_m.group(1) and r["permission_type"] == pt_m.group(1)
-                ]
-                # Convert aware UTC to naive UTC (exact UTC client scenario so only LIMIT 10 triggers).
-                converted = [
-                    dict(
-                        r,
-                        effective_from=r["effective_from"].astimezone(timezone.utc).replace(tzinfo=None),
-                        effective_to=(
-                            r["effective_to"].astimezone(timezone.utc).replace(tzinfo=None)
-                            if r["effective_to"] is not None else None
-                        ),
-                    )
-                    for r in filtered
-                ]
-                if lim_m:
-                    converted = converted[: int(lim_m.group(1))]
-                return _FakeDF(converted)
+    def test_p0_05b_non_utc_client_before_start(self):
+        from tests.gold.qa.fixtures import make_permission
+        start = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        before = (start - timedelta(hours=3)).astimezone(timezone(timedelta(hours=-4)))
+        row = make_permission("pub_tz", "INTERNAL_ANALYTICS", 1, "APPROVED", start)
+        self._permission_result("pub_tz", [row], before)
 
-        with patch.object(permissions, "_spark", return_value=_Limit10Spark()), \
-                patch.object(permissions, "_table", return_value="joblens.test.metadata_source_permissions"):
-            actual = permissions.evaluate_source_permission(
-                "pub_over_10_revoked", "INTERNAL_ANALYTICS", at=at_utc
-            )
-
-        expected = evaluate_permission_reference(
-            perm_rows, "pub_over_10_revoked", "INTERNAL_ANALYTICS", at_utc
-        )
-        self.assertIn("LIMIT 10", captured_sql[0])
-        self.assertNotIn("ORDER BY", captured_sql[0])
-        print(
-            f"[P0-5a LIMIT 10] EXPECTED={expected['decision']} ({expected['reason']}) | "
-            f"ACTUAL={actual['decision']} ({actual['reason']}, pid={actual['permission_id']})"
-        )
-        # Reproduces the CRITICAL fail-open defect:
-        self.assertEqual(expected["decision"], "DENIED")
-        self.assertEqual(actual["decision"], "GRANTED")
-        self.assertEqual(actual["permission_id"], "pub_over_10_revoked#INTERNAL_ANALYTICS#v10")
-
-    def test_p0_05b_permissions_non_utc_client_timestamp_boundary_shift(self):
-        """Reproduces boundary shift when Spark client returns naive local time instead of UTC."""
-        # Approved from 2026-06-01T00:00:00Z; evaluated at 2026-05-31T21:00:00Z (3h BEFORE start!).
-        # In Asia/Tashkent (UTC+5), PySpark converts 2026-06-01T00:00:00Z to naive 2026-06-01 05:00:00;
-        # in America/New_York (UTC-4 EDT), PySpark converts 2026-06-01T00:00:00Z to naive 2026-05-31 20:00:00!
-        # permissions.py compares at_naive=2026-05-31 21:00:00 against local-naive 2026-05-31 20:00:00 -> GRANTED!
-        perm_rows = [
-            {
-                "permission_id": "pub_tz#INTERNAL_ANALYTICS#v1",
-                "source_id": "pub_tz",
-                "permission_type": "INTERNAL_ANALYTICS",
-                "permission_status": "APPROVED",
-                "effective_from": datetime(2026, 6, 1, 0, 0, 0, tzinfo=timezone.utc),
-                "effective_to": None,
-                "evidence_reference": "REF-TZ",
-            }
-        ]
-        at_utc = datetime(2026, 5, 31, 21, 0, 0, tzinfo=timezone.utc)  # 3h BEFORE effective_from!
-        ny_edt = timezone(timedelta(hours=-4))
-
-        class _LocalTzSpark:
-            def sql(self, stmt: str):
-                converted = [
-                    dict(
-                        r,
-                        effective_from=r["effective_from"].astimezone(ny_edt).replace(tzinfo=None),
-                        effective_to=None,
-                    )
-                    for r in perm_rows
-                ]
-                return _FakeDF(converted)
-
-        with patch.object(permissions, "_spark", return_value=_LocalTzSpark()), \
-                patch.object(permissions, "_table", return_value="joblens.test.metadata_source_permissions"):
-            actual = permissions.evaluate_source_permission(
-                "pub_tz", "INTERNAL_ANALYTICS", at=at_utc
-            )
-        expected = evaluate_permission_reference(perm_rows, "pub_tz", "INTERNAL_ANALYTICS", at_utc)
-        print(
-            f"[P0-5b TZ SHIFT] at_utc={at_utc.isoformat()} (3h before 2026-06-01T00:00Z) | "
-            f"EXPECTED={expected['decision']} | ACTUAL(EDT client)={actual['decision']} ({actual['reason']})"
-        )
-        self.assertEqual(expected["decision"], "DENIED")
-        self.assertEqual(actual["decision"], "GRANTED")
-
-    # ------------------------------------------------------------------
     # P0-6: Naive timestamp('{...}') SQL literals -> FIXED in Phase 6F-B!
     # ------------------------------------------------------------------
     def test_p0_06_naive_timestamp_sql_literals_in_silver_modules(self):
