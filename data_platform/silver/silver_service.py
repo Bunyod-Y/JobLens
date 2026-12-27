@@ -66,6 +66,11 @@ class SilverInterrupt(RuntimeError):
         self.state = state
 
 
+def _utc_ts(value) -> str:
+    """UTC-exact SQL literal independent of Spark session timezone."""
+    return f"timestamp_micros({md._epoch_micros(md._normalize_reference_time(value))})"
+
+
 def _now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
@@ -429,7 +434,7 @@ def run_silver_processing(config: dict, run_id: str = None,
         "jl_silver_accepted_keys")
     _spark().sql(
         f"UPDATE {silver_writer.quarantine_table()} SET "
-        f"  resolution_status = 'RESOLVED', resolved_at = timestamp('{now}') "
+        f"  resolution_status = 'RESOLVED', resolved_at = {_utc_ts(now)} "
         f"WHERE resolution_status = 'UNRESOLVED' AND bronze_reference IS NOT NULL "
         f"AND posting_key IN "
         f"  (SELECT posting_key FROM jl_silver_accepted_keys)")

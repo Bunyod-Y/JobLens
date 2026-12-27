@@ -41,6 +41,11 @@ REJECTION_REASONS = ("MISSING_SOURCE_ID", "MISSING_TITLE", "INVALID_COUNTRY",
                      "UNSUPPORTED_PAYLOAD_STRUCTURE")
 
 
+def _utc_ts(value) -> str:
+    """UTC-exact SQL literal independent of Spark session timezone."""
+    return f"timestamp_micros({md._epoch_micros(md._normalize_reference_time(value))})"
+
+
 def _spark() -> SparkSession:
     return SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
 
@@ -118,7 +123,7 @@ def derive_rejections(events_df: DataFrame, transformation_version: int,
           primary_reason.reason AS rejection_reason,
           failed_rule_ids,
           {int(transformation_version)} AS transformation_version,
-          timestamp('{rejected_at}') AS rejected_at,
+          {_utc_ts(rejected_at)} AS rejected_at,
           'UNRESOLVED' AS resolution_status,
           NULL AS resolved_at
         FROM agg
@@ -150,7 +155,7 @@ def resolve_posting(posting_key: str, resolved_at) -> int:
     t = quarantine_table()
     _spark().sql(
         f"UPDATE {t} SET resolution_status = 'RESOLVED', "
-        f"  resolved_at = timestamp('{resolved_at}') "
+        f"  resolved_at = {_utc_ts(resolved_at)} "
         f"WHERE posting_key = '{_esc(posting_key)}' "
         f"AND resolution_status = 'UNRESOLVED' AND bronze_reference IS NOT NULL")
     return _spark().sql(
