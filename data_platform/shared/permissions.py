@@ -123,7 +123,7 @@ def evaluate_source_permission(source_id: str, permission_type: str,
     row = active[0]
     status = row["permission_status"]
     if status != "APPROVED":
-        return deny("approval expired" if expired else "active permission is not APPROVED", status)
+        return deny("active permission is not APPROVED", status)
     if not (row["evidence_reference"] or "").strip():
         return deny("APPROVED without evidence_reference", status)
     if not (row["permission_id"] or "").strip() or not row["permission_version"] or row["permission_version"] < 1:

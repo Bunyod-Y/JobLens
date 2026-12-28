@@ -304,13 +304,101 @@ class GoldCorePendingIntegrationTests(unittest.TestCase):
         self.assertCountEqual(g.skill_demand(self.pop, mixed, ids, SPEC).collect(), self.demand.values())
         self.assertFalse(g.eligible(self.pop, replace(SPEC, dictionary_version=2)).take(1))
 
+        # Directly exercise gold_service._materialize()'s actual stale-skill-evidence guard.
+        role_df = self.spark.sql("""SELECT true is_enabled, 1 dictionary_version, 'data_engineer' role_id,
+            'Data Engineer' canonical_role_name, timestamp('2026-01-01') effective_from,
+            cast(NULL AS timestamp) effective_to""")
+        skill_df = self.spark.sql("""SELECT true is_enabled, 1 dictionary_version, skill_id,
+            skill_id canonical_skill_name, timestamp('2026-01-01') effective_from,
+            cast(NULL AS timestamp) effective_to FROM VALUES ('sql'),('python'),('apache_spark'),('pyspark'),('sql_server') AS t(skill_id)""")
+        country_df = self.spark.sql("SELECT 'test_publisher' source_id, 'GB' country_code, 'United Kingdom' country_name")
+        cp_df = self.spark.sql(f"""SELECT '{SPEC.scope_id}' scope_id, '{SPEC.bronze_run_id}' last_successful_run_id,
+            timestamp('2026-06-01') last_complete_window_start, timestamp('2026-06-10') last_complete_window_end""")
+        qm_df = self.spark.sql(f"""SELECT '{SPEC.bronze_run_id}' run_id, 'test_publisher' source_id,
+            '{SPEC.scope_id}' scope_id, 'SUCCESS' request_status, 0 records_received,
+            parse_json('{{"page":1}}') request_params""")
+        hist_df = self.pop.selectExpr(
+            "posting_key", "1 version_number", "timestamp('2026-06-01') valid_from",
+            "cast(NULL AS timestamp) valid_to", "true is_current", "role_id", "record_status",
+            "sha2(posting_key, 256) business_hash")
+        cur_df = self.pop.withColumn(
+            "source_job_id", F.element_at(F.split("posting_key", ":"), 3)
+        ).withColumn("first_seen_at", F.col("last_seen_at")).withColumn(
+            "transformation_version", F.lit(1)
+        ).withColumn("business_hash", F.sha2("posting_key", 256))
+        obs_df = self.pop.selectExpr("'test_publisher' source_id", "posting_key", "timestamp('2026-06-02') observed_at")
+        stale_row = self.frame(
+            [{"posting_key": "test_publisher:GB:101", "skill_id": "unlisted_v1_skill", "dictionary_version": 1}],
+            "posting_key STRING, skill_id STRING, dictionary_version INT")
+        base_frames = dict(
+            role_aliases=role_df, skill_dictionary=skill_df, country_config=country_df,
+            checkpoints=cp_df, query_manifests=qm_df, job_postings=cur_df,
+            job_postings_history=hist_df, posting_observations=obs_df,
+            job_skills=mixed.union(stale_row),
+        )
+        ctx = {"barrier": {
+            "reference_us": inputs.permissions.epoch_micros(SPEC.cutoff),
+            "silver_version": 1,
+            "bronze_end_us": inputs.permissions.epoch_micros(SPEC.cutoff),
+        }}
+        with (patch.object(writer, "write_snapshot", side_effect=lambda _s, _r, _n, df: df),
+              patch.object(svc.dq, "record")):
+            with self.assertRaisesRegex(ValueError, "Stale skill evidence"):
+                svc._materialize(self.spark, RUN, SPEC, ctx, base_frames)
+            # Without the unlisted v1 skill, the extra v2 skill row is cleanly ignored.
+            clean_frames = dict(base_frames, job_skills=mixed)
+            received, displayed = svc._materialize(self.spark, RUN, SPEC, ctx, clean_frames)
+            self.assertEqual((received, displayed), (4, 2))
+
     def test_GL_28_unaligned_or_expired_dictionary_blocks_gold_build(self):
-        expired = self.spark.sql("""SELECT true is_enabled, 1 dictionary_version, 'data_engineer' role_id,
-            timestamp('2026-01-01') effective_from, timestamp('2026-06-10') effective_to,
-            'test_publisher' source_id, 'GB' country_code""")
-        frames = dict(role_aliases=expired, skill_dictionary=expired, country_config=expired)
+        country = self.spark.sql("SELECT 'test_publisher' source_id, 'GB' country_code, 'United Kingdom' country_name")
+        role_ok = self.spark.sql("""SELECT true is_enabled, 1 dictionary_version, 'data_engineer' role_id,
+            'Data Engineer' canonical_role_name, timestamp('2026-01-01') effective_from,
+            timestamp('2026-06-10') effective_to""")
+        skill_ok = self.spark.sql("""SELECT true is_enabled, 1 dictionary_version, 'sql' skill_id,
+            'SQL' canonical_skill_name, timestamp('2026-01-01') effective_from,
+            timestamp('2026-06-10') effective_to""")
+        def ctx_at(dt):
+            return {"barrier": {"reference_us": inputs.permissions.epoch_micros(dt)}}
+        def us_offset(dt, delta_us):
+            from datetime import timedelta
+            return dt + timedelta(microseconds=delta_us)
+
+        start = SPEC.cutoff.replace(month=1, day=1)
+        end = SPEC.cutoff  # 2026-06-10T00:00:00Z
+
+        # 1. Exact effective-time boundaries [effective_from, effective_to)
         with self.assertRaisesRegex(ValueError, "Missing effective dictionary"):
-            svc._labels(frames, SPEC, {"barrier": {"reference_us": inputs.permissions.epoch_micros(SPEC.cutoff)}})
+            svc._labels(dict(role_aliases=role_ok, skill_dictionary=skill_ok, country_config=country),
+                        SPEC, ctx_at(us_offset(start, -1)))
+        labels_start, _ = svc._labels(dict(role_aliases=role_ok, skill_dictionary=skill_ok, country_config=country),
+                                      SPEC, ctx_at(start))
+        self.assertTrue(labels_start.take(1))
+        labels_last_us, _ = svc._labels(dict(role_aliases=role_ok, skill_dictionary=skill_ok, country_config=country),
+                                        SPEC, ctx_at(us_offset(end, -1)))
+        self.assertTrue(labels_last_us.take(1))
+        with self.assertRaisesRegex(ValueError, "Missing effective dictionary"):
+            svc._labels(dict(role_aliases=role_ok, skill_dictionary=skill_ok, country_config=country),
+                        SPEC, ctx_at(end))
+
+        # 2. Disabled role or skill dictionary
+        role_dis = role_ok.withColumn("is_enabled", F.lit(False))
+        skill_dis = skill_ok.withColumn("is_enabled", F.lit(False))
+        for label, r_df, s_df in [
+            ("role disabled", role_dis, skill_ok),
+            ("skill disabled", role_ok, skill_dis),
+            ("skill missing", role_ok, skill_ok.limit(0)),
+            ("unaligned version", role_ok, skill_ok.withColumn("dictionary_version", F.lit(2))),
+        ]:
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, "Missing effective dictionary"):
+                svc._labels(dict(role_aliases=r_df, skill_dictionary=s_df, country_config=country),
+                            SPEC, ctx_at(start))
+
+        # 3. Duplicate conflicting labels for same (facet, value)
+        skill_dup = skill_ok.union(skill_ok.withColumn("canonical_skill_name", F.lit("Structured Query Language")))
+        with self.assertRaisesRegex(ValueError, "Invalid or ambiguous facet dictionary"):
+            svc._labels(dict(role_aliases=role_ok, skill_dictionary=skill_dup, country_config=country),
+                        SPEC, ctx_at(start))
 
     def test_GL_29_dictionary_version_tagged_explicitly(self):
         self.assertEqual({r.dictionary_version for r in self.demand.values()}, {1})
@@ -323,8 +411,70 @@ class GoldCorePendingIntegrationTests(unittest.TestCase):
                 self.grants()
 
     def test_GL_33_over_10_permission_versions_revocation_gold_core(self):
-        with self.assertRaisesRegex(ValueError, "ambiguous active grant"):
-            self.grants(revoke=True)
+        config = self.spark.sql("""SELECT source_id, 'GB' country_code, true is_enabled
+            FROM VALUES ('test_publisher') AS t(source_id)""")
+
+        def build_history(active_approved=False):
+            recs = [dict(source_id="test_publisher", permission_id=r, permission_type=r,
+                         permission_version=1, permission_status="APPROVED", evidence_reference="fixture",
+                         effective_from="2026-01-01", effective_to=None, retention_days=None)
+                    for r in ("INTERNAL_TRANSFORMATION", "HISTORICAL_RETENTION")]
+            # 10 historical expired INTERNAL_ANALYTICS APPROVED rows (v1..v10)
+            for v in range(1, 11):
+                recs.append(dict(
+                    source_id="test_publisher", permission_id=f"ia_v{v}",
+                    permission_type="INTERNAL_ANALYTICS", permission_version=v,
+                    permission_status="APPROVED", evidence_reference="fixture",
+                    effective_from=f"2025-{v:02d}-01",
+                    effective_to=("2026-07-01" if (active_approved and v == 10) else f"2025-{v:02d}-20"),
+                    retention_days=None))
+            # v11: authoritative active REVOKED beyond LIMIT 10
+            recs.append(dict(
+                source_id="test_publisher", permission_id="ia_v11",
+                permission_type="INTERNAL_ANALYTICS", permission_version=11,
+                permission_status="REVOKED", evidence_reference="revocation-ref",
+                effective_from="2026-06-01", effective_to=None, retention_days=None))
+            # v12: future PENDING
+            recs.append(dict(
+                source_id="test_publisher", permission_id="ia_v12",
+                permission_type="INTERNAL_ANALYTICS", permission_version=12,
+                permission_status="PENDING", evidence_reference=None,
+                effective_from="2027-01-01", effective_to=None, retention_days=None))
+            return self.frame(recs, """source_id STRING, permission_id STRING, permission_type STRING,
+                permission_version INT, permission_status STRING, evidence_reference STRING,
+                effective_from TIMESTAMP, effective_to TIMESTAMP, retention_days INT""")
+
+        # Case 1: Isolated active REVOKED v11 (no overlapping APPROVED row).
+        # Verifies exact REVOKED decision AND reason (not masked by ambiguity guard!).
+        h_isolated = build_history(active_approved=False)
+        h_isolated.createOrReplaceTempView("qa_perm_revoked_isolated")
+        with patch.object(inputs.permissions, "_table", return_value="qa_perm_revoked_isolated"):
+            verdict = inputs.permissions.evaluate_source_permission(
+                "test_publisher", "INTERNAL_ANALYTICS", at=SPEC.cutoff)
+            self.assertEqual(verdict["decision"], "DENIED")
+            self.assertEqual(verdict["permission_status"], "REVOKED")
+            self.assertEqual(verdict["reason"], "active REVOKED record")
+            self.assertIsNone(verdict["permission_id"])
+            self.assertEqual([r["permission_version"] for r in verdict["active_records"]], [11])
+            with self.assertRaisesRegex(ValueError, "Grant denied"):
+                inputs.authorize(dict(source_config=config, country_config=config,
+                                      source_permissions=h_isolated), SPEC, SPEC.cutoff)
+
+        # Case 2: Overlapping active APPROVED v10 + active REVOKED v11.
+        # Shared resolver STILL reports exact REVOKED dominance (not generic conflict).
+        h_overlap = build_history(active_approved=True)
+        h_overlap.createOrReplaceTempView("qa_perm_revoked_overlap")
+        with patch.object(inputs.permissions, "_table", return_value="qa_perm_revoked_overlap"):
+            verdict_ov = inputs.permissions.evaluate_source_permission(
+                "test_publisher", "INTERNAL_ANALYTICS", at=SPEC.cutoff)
+            self.assertEqual(verdict_ov["decision"], "DENIED")
+            self.assertEqual(verdict_ov["permission_status"], "REVOKED")
+            self.assertEqual(verdict_ov["reason"], "active REVOKED record")
+            self.assertEqual(sorted(r["permission_version"] for r in verdict_ov["active_records"]), [10, 11])
+            # Gold's independent guard also fails closed on >1 active row.
+            with self.assertRaisesRegex(ValueError, "ambiguous active grant"):
+                inputs.authorize(dict(source_config=config, country_config=config,
+                                      source_permissions=h_overlap), SPEC, SPEC.cutoff)
 
     def test_GL_34_mixed_authorized_and_denied_sources(self):
         with self.assertRaisesRegex(ValueError, "Missing"):
@@ -350,13 +500,81 @@ class GoldCorePendingIntegrationTests(unittest.TestCase):
         self.assertTrue(all(r.mode is None and r.location is None for r in rows))
 
     def test_GL_38_empty_complete_vs_incomplete_vs_unknown_coverage(self):
-        evidence = dict(window_start=SPEC.cutoff.replace(day=1), window_end=SPEC.cutoff,
-                        completed_pages=1, retrieved_records=0, requests_ok=True, last_complete_at=SPEC.cutoff)
-        for ev, status in [(evidence, "COMPLETE"), ({}, "UNKNOWN"),
-                           (dict(evidence, window_start=SPEC.cutoff.replace(day=2)), "PARTIAL")]:
-            frame = g.source_coverage(self.spark, SPEC, ev)
-            self.assertEqual(frame.first().coverage_status, status)
-            self.assertEqual(svc.dq.reconcile("source_coverage", frame, frame), status == "COMPLETE")
+        base_ev = dict(window_start=SPEC.cutoff.replace(day=1), window_end=SPEC.cutoff,
+                       completed_pages=1, retrieved_records=0, requests_ok=True, last_complete_at=SPEC.cutoff)
+        empty_hist = self.history.limit(0).withColumn("published_at", F.lit(None).cast("timestamp"))
+        empty_obs = self.spark.sql("SELECT '' source_id, '' posting_key, cast(NULL AS timestamp) observed_at WHERE false")
+
+        # 1. Verified COMPLETE empty retrieval -> succeeds; market_trends counts are 0.
+        complete_frame = g.source_coverage(self.spark, SPEC, base_ev)
+        self.assertEqual((complete_frame.first().coverage_status, complete_frame.first().reason_code),
+                         ("COMPLETE", "verified_empty"))
+        mt_complete = g.market_trends(empty_hist, empty_obs, SPEC, True)
+        self.assertTrue(all(r.published_posting_count == 0 and r.first_observed_posting_count == 0
+                            for r in mt_complete.collect()))
+        self.assertTrue(svc.dq.reconcile("source_coverage", complete_frame, complete_frame))
+        self.assertTrue(svc.dq.reconcile("market_trends", mt_complete, mt_complete))
+
+        # 2. Incomplete outcomes: UNKNOWN, PARTIAL (window_gap), FAILED (requests_ok=False ->
+        #    evaluate_coverage maps to PARTIAL/request_failure), and NO_DATA without
+        #    authoritative completeness (planned_pages=0, stable_total=False -> PARTIAL/no_pages_planned).
+        incomplete_cases = [
+            ("UNKNOWN", SPEC, {}, "UNKNOWN", "missing_evidence"),
+            ("PARTIAL_WINDOW", SPEC, dict(base_ev, window_start=SPEC.cutoff.replace(day=2)), "PARTIAL", "window_gap"),
+            ("FAILED_REQUEST", SPEC, dict(base_ev, requests_ok=False), "PARTIAL", "request_failure"),
+            ("NO_DATA_UNPROVEN", replace(SPEC, planned_pages=0, source_reported_total=0, stable_total=False),
+             dict(base_ev, completed_pages=0), "PARTIAL", "no_pages_planned"),
+        ]
+        for label, case_spec, ev, expected_status, expected_reason in incomplete_cases:
+            with self.subTest(case=label):
+                cov = g.source_coverage(self.spark, case_spec, ev)
+                row = cov.first()
+                self.assertEqual((row.coverage_status, row.reason_code, row.coverage_complete),
+                                 (expected_status, expected_reason, False))
+                self.assertFalse(svc.dq.reconcile("source_coverage", cov, cov))
+                mt = g.market_trends(empty_hist, empty_obs, case_spec, False)
+                self.assertTrue(all(r.published_posting_count is None and r.first_observed_posting_count is None
+                                    for r in mt.collect()))
+                self.assertFalse(svc.dq.reconcile("market_trends", mt, mt))
+                # Confirm CriticalFailure is raised when recording failed coverage DQ.
+                with patch.object(svc.dq, "merge"):
+                    with self.assertRaises(svc.dq.CriticalFailure):
+                        svc.dq.record(self.spark, RUN, "source_coverage", False, row.coverage_status)
+
+        # 3. Regression: stable totals alone cannot prove an empty retrieval.
+        zero_plan_stable = g.source_coverage(
+            self.spark, replace(SPEC, planned_pages=0, source_reported_total=0, stable_total=True),
+            dict(base_ev, completed_pages=0))
+        zero = zero_plan_stable.first()
+        self.assertEqual((zero.coverage_status, zero.reason_code, zero.coverage_complete),
+                         ("PARTIAL", "no_pages_planned", False))
+        self.assertFalse(svc.dq.reconcile("source_coverage", zero_plan_stable, zero_plan_stable))
+
+        # 4. BLOCKED outcome: denied permission blocks build_gold before source_coverage writes
+        #    and releases the exclusive guard cleanly after terminal block write succeeds.
+        with (patch.object(inputs, "isolated"),
+              patch.object(ownership, "exclusive") as excl,
+              patch.object(ownership, "assert_owner"),
+              patch.object(svc, "_session", return_value=self.spark),
+              patch.object(writer, "restore_inputs", return_value=None),
+              patch.object(svc, "_run", return_value=Mock(
+                  environment="test", run_id=RUN, pipeline_name="gold_core",
+                  source_id=SPEC.source_id, country_code=SPEC.country_code,
+                  role_id="gold", status="CREATED", snapshot_id=None)),
+              patch.object(svc, "_registry", return_value=self.spark.sql("SELECT 1 WHERE false")),
+              patch.object(svc.rm, "initialize_run"),
+              patch.object(svc.rm, "block_run") as block_run,
+              patch.object(inputs, "capture", side_effect=ValueError("Grant denied")),
+              patch.object(writer, "write_snapshot") as write_snap,
+              patch.object(self.spark, "table", return_value=self.spark.sql(
+                  f"SELECT '{RUN}' run_id, 'CREATED' status, 'gold_core' pipeline_name, cast(NULL AS string) snapshot_id"))):
+            with self.assertRaisesRegex(svc.CaptureBlocked, "Gold capture blocked") as caught:
+                svc.build_gold(RUN, SPEC)
+            self.assertIsInstance(caught.exception.__cause__, ValueError)
+            self.assertIn("Grant denied", str(caught.exception.__cause__))
+            block_run.assert_called_once_with(RUN, "GOLD_CAPTURE_BLOCKED")
+            excl.return_value.__enter__.return_value.release.assert_called_once_with(self.spark)
+            write_snap.assert_not_called()
 
     def test_GL_39_pinned_delta_input_reproducibility_identical_output(self):
         reader = Mock()

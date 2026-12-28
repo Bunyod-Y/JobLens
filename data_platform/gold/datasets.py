@@ -184,7 +184,7 @@ def coverage_decision(spec, evidence):
     end = datetime.combine(date.fromisoformat(spec.period_end), time.min, timezone.utc)
     if not (evidence["window_start"] <= start < end <= evidence["window_end"] <= spec.cutoff):
         return "PARTIAL", "window_gap"
-    if (spec.source_reported_total == 0 and spec.stable_total is True
+    if (spec.planned_pages > 0 and spec.source_reported_total == 0 and spec.stable_total is True
             and evidence["requests_ok"] is True and evidence["retrieved_records"] == 0
             and evidence["completed_pages"] == spec.planned_pages):
         return "COMPLETE", "verified_empty"

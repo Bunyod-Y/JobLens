@@ -63,9 +63,12 @@ def reconcile(name, candidate, persisted):
                         "(eligible_posting_count = 0) <> (demand_ratio IS NULL) OR demand_ratio NOT BETWEEN 0 AND 1",
         "market_trends": "NOT coverage_complete OR published_posting_count IS NULL OR first_observed_posting_count IS NULL",
         "salary_statistics": "is_suppressed <> (valid_observation_count < 10) OR "
+                             "salary_p25 <= 0 OR salary_median <= 0 OR salary_p75 <= 0 OR "
                              "is_suppressed <> (salary_p25 IS NULL) OR is_suppressed <> (salary_median IS NULL) "
                              "OR is_suppressed <> (salary_p75 IS NULL) OR salary_p25 > salary_median OR salary_median > salary_p75",
-        "source_coverage": "NOT coverage_complete OR coverage_status <> 'COMPLETE'",
+        "source_coverage": "NOT coverage_complete OR coverage_status <> 'COMPLETE' OR "
+                           "planned_pages IS NULL OR planned_pages <= 0 OR completed_pages IS NULL OR "
+                           "completed_pages <> planned_pages",
     }
     if persisted.where(rules[name]).take(1):
         return False

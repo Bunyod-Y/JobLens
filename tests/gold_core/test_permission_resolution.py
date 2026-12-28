@@ -79,6 +79,13 @@ class PermissionResolution(unittest.TestCase):
         for evidence in ("", "  ", None):
             self.assertEqual(self.resolve([("APPROVED", 0, None, evidence)])["decision"], p.DENIED)
 
+    def test_active_pending_after_expired_approval(self):
+        result = self.resolve([("APPROVED", -10, 0, "old"), ("PENDING", 0, None, "new")])
+        self.assertEqual((result["decision"], result["permission_status"], result["reason"]),
+                         (p.DENIED, "PENDING", "active permission is not APPROVED"))
+        self.assertEqual([r["permission_id"] for r in result["active_records"]], ["p2"])
+        self.assertIsNone(result["permission_id"])
+
     def test_inactive_and_missing(self):
         self.assertIn("expired", self.resolve([("APPROVED", -1, 0, "ok")])["reason"])
         self.assertEqual(self.resolve([("APPROVED", 1, 2, "ok")])["decision"], p.DENIED)

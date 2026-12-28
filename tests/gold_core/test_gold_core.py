@@ -48,6 +48,50 @@ class GoldSmoke(unittest.TestCase):
         """)
         cls.skills = cls.spark.sql("SELECT 'mocksource:GB:000' posting_key,'sql' skill_id,1 dictionary_version")
 
+    def test_runtime_dictionary_probes_with_only_v1(self):
+        from unittest.mock import patch
+        from tests.gold_runtime import probes
+
+        base = self.spark.sql("""
+            SELECT 1 dictionary_version, true is_enabled,
+                   timestamp'2026-01-01' effective_from, cast(NULL AS timestamp) effective_to,
+                   'data_engineer' role_id, 'Engineer' canonical_role_name,
+                   'sql' skill_id, 'SQL' canonical_skill_name, 'mocksource' source_id,
+                   'GB' country_code, 'United Kingdom' country_name
+        """)
+        frames = dict(role_aliases=base, skill_dictionary=base, country_config=base)
+        ctx = {"barrier": {"reference_us": int(SPEC.cutoff.timestamp()) * 1000000}}
+        original = probes.svc._labels
+        versions = []
+        def inspect(inputs, spec, context):
+            versions.append(tuple(tuple(r.dictionary_version for r in inputs[k].collect())
+                                  for k in ("role_aliases", "skill_dictionary")))
+            return original(inputs, spec, context)
+
+        with (patch.object(probes, "saved", return_value=(self.spark, SPEC, ctx, frames)),
+              patch.object(probes.svc, "_labels", side_effect=inspect)):
+            probes.dictionaries(RUN)
+        self.assertEqual(len(versions), 15)
+        for pair in (((), (1,)), ((1,), ()), ((-1,), (1,)), ((1,), (-1,))):
+            self.assertIn(pair, versions)
+        self.assertEqual(base.first().dictionary_version, 1)
+
+    def test_salary_reconciliation_rejects_nonpositive_ordered_quantiles(self):
+        from data_platform.quality.gold_checks import reconcile
+        from pyspark.sql import functions as F
+
+        stats = g.salary_statistics(self.jobs, SPEC).localCheckpoint()
+        self.assertEqual(stats.count(), 1)
+        self.assertTrue(reconcile("salary_statistics", stats, stats))
+        for values in ((0, 1, 2), (-1, 1, 2), (-1, 0, 2), (-3, -2, -1), (0, 0, 0)):
+            with self.subTest(values=values):
+                bad = stats
+                for col, n in zip(("salary_p25", "salary_median", "salary_p75"), values):
+                    bad = bad.withColumn(col, F.lit(n).cast("decimal(18,2)"))
+                self.assertFalse(reconcile("salary_statistics", bad, bad))
+        suppressed = g.salary_statistics(self.jobs.limit(9), SPEC)
+        self.assertTrue(reconcile("salary_statistics", suppressed, suppressed))
+
     def test_cards_and_facets(self):
         cards = g.job_explorer(g.eligible(self.jobs, SPEC), self.skills, SPEC)
         rows = cards.orderBy("row_id").collect()
@@ -331,6 +375,27 @@ class GoldSmoke(unittest.TestCase):
         self.assertEqual(result["permission_status"], "REVOKED")
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             permission_guard([history[0], history[-1]], result)
+
+    def test_zero_pages_cannot_establish_empty_coverage(self):
+        from dataclasses import replace
+        from data_platform.quality import gold_checks
+        from pyspark.sql import functions as F
+
+        plan = replace(SPEC, planned_pages=0, stable_total=True, source_reported_total=0)
+        evidence = dict(window_start=SPEC.cutoff.replace(month=2), window_end=SPEC.cutoff,
+                        requests_ok=True, last_complete_at=SPEC.cutoff, completed_pages=0,
+                        retrieved_records=0)
+        self.assertEqual(g.coverage_decision(plan, evidence), ("PARTIAL", "no_pages_planned"))
+        invalid = g.source_coverage(self.spark, plan, evidence)
+        legacy = invalid.withColumn("coverage_status", F.lit("COMPLETE")).withColumn(
+            "coverage_complete", F.lit(True)).withColumn("reason_code", F.lit("verified_empty"))
+        self.assertFalse(gold_checks.reconcile("source_coverage", legacy, legacy))
+        for pages in (1, 2):
+            spec = replace(plan, planned_pages=pages)
+            proof = dict(evidence, completed_pages=pages)
+            self.assertEqual(g.coverage_decision(spec, proof), ("COMPLETE", "verified_empty"))
+            self.assertEqual(g.coverage_decision(spec, evidence), ("PARTIAL", "pages_missing"))
+            self.assertEqual(g.coverage_decision(spec, dict(proof, last_complete_at=None))[0], "UNKNOWN")
 
     def test_complete_empty_scope(self):
         from dataclasses import replace
