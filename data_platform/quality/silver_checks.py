@@ -29,6 +29,11 @@ from data_platform.silver import silver_writer as sw
 from data_platform.silver.scd_type2 import business_hash_expr
 
 
+def _utc_ts(value) -> str:
+    """UTC-exact SQL literal independent of Spark session timezone."""
+    return f"timestamp_micros({md._epoch_micros(md._normalize_reference_time(value))})"
+
+
 def _spark() -> SparkSession:
     return SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
 
@@ -60,8 +65,8 @@ def _record(run_id, check_id, check_name, severity, status, table_name,
         f"'{_esc(str(expected) if expected is not None else '')}' AS expected_value, "
         f"'{_esc(str(actual) if actual is not None else '')}' AS actual_value, "
         f"{int(failed_count)} AS failed_record_count, '{_esc(status)}' AS result_status, "
-        f"timestamp('{now}') AS checked_at, {error_code_sql} AS error_code, "
-        f"timestamp('{now}') AS created_at"
+        f"{_utc_ts(now)} AS checked_at, {error_code_sql} AS error_code, "
+        f"{_utc_ts(now)} AS created_at"
     ).createOrReplaceTempView("jl_sdq_src")
     _spark().sql(
         f"MERGE INTO {t} AS tgt USING jl_sdq_src AS src "
