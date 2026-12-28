@@ -16,6 +16,48 @@ POINTS = dict(zip(("G-F01", "G-F02", "G-F03", "G-F04", "G-F05", "G-F06", "G-F07"
                   ("source_coverage", "job_explorer", "filter_options", "homepage_metrics",
                    "skill_demand", "market_trends", "salary_statistics")))
 
+# Exact Delta conflict conditions recognized as confirmed contention losses.
+# Exact string matches only - no prefix or substring matching.
+_SUPPORTED_CONDITIONS = frozenset({
+    "DELTA_CONCURRENT_WRITE",
+    "DELTA_CONCURRENT_DELETE_READ",
+    "DELTA_CONCURRENT_DELETE_DELETE",
+    "DELTA_CONCURRENT_APPEND",
+    "DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES",
+})
+
+
+def _extract_condition(exc):
+    """Safely extract the Delta conflict condition from an exception.
+
+    Returns the condition string only when getCondition is callable, returns
+    an exact str, and does not raise. Returns None for missing, non-callable,
+    raising, non-str, or malformed conditions. The original exception is never
+    raised here - fail-closed behavior is preserved by the caller.
+
+    getattr and callable validation are performed inside the try block so that
+    a raising __getattr__ accessor or a raising property-backed getCondition
+    also returns None instead of masking the original exception.
+    """
+    try:
+        get_condition = getattr(exc, "getCondition", None)
+        if not callable(get_condition):
+            return None
+        condition = get_condition()
+    except Exception:
+        return None
+    return condition if type(condition) is str else None
+
+
+def _is_supported_condition(condition):
+    """Return True only for exact string matches in the support allowlist.
+
+    Uses exact type(condition) is str validation so str subclasses with
+    overridden equality or hashing never match by surprise, and non-string
+    conditions never raise TypeError during membership testing.
+    """
+    return type(condition) is str and condition in _SUPPORTED_CONDITIONS
+
 
 class InjectedStop(RuntimeError):
     pass
@@ -157,11 +199,9 @@ def contend(race, worker, execution):
             winner = ownership.acquire(spark, race["rid"])
     except Exception as exc:
         # Do not accept transport errors as evidence of a losing writer.
-        condition = getattr(exc, "getCondition", lambda: None)()
+        condition = _extract_condition(exc)
         stale = isinstance(exc, ValueError) and str(exc) == "Stale or missing Gold ownership"
-        if not armed or not (stale or condition in (
-                "DELTA_CONCURRENT_WRITE", "DELTA_CONCURRENT_DELETE_READ",
-                "DELTA_CONCURRENT_DELETE_DELETE", "DELTA_CONCURRENT_APPEND")):
+        if not armed or not (stale or _is_supported_condition(condition)):
             raise
         return dict(worker=worker, execution=execution, won=False, claim=ticket(spark, race["rid"]),
                     reason=condition or str(exc))
