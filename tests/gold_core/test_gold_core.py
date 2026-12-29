@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 
 from data_platform.gold import datasets as g
 from data_platform.gold.context import BuildSpec
@@ -452,3 +453,284 @@ class GoldSmoke(unittest.TestCase):
         self.assertEqual([r.posting_key for r in g.valid_salaries(values, SPEC).collect()], ["valid"])
         row = g.salary_statistics(values, SPEC).first()
         self.assertEqual((row.valid_observation_count, row.salary_median), (1, None))
+
+    def test_source_coverage_rejects_invalid_complete_evidence(self):
+        """Persisted COMPLETE coverage rows with invalid totals must fail reconciliation."""
+        from data_platform.quality.gold_checks import reconcile
+        from dataclasses import replace
+
+        spec = replace(SPEC, planned_pages=1, source_reported_total=5, stable_total=True)
+
+        def base_ev():
+            return dict(window_start=SPEC.cutoff.replace(month=2),
+                        window_end=SPEC.cutoff, requests_ok=True,
+                        last_complete_at=SPEC.cutoff, completed_pages=1,
+                        retrieved_records=5)
+
+        # Valid COMPLETE row passes
+        valid = g.source_coverage(self.spark, spec, base_ev())
+        self.assertTrue(reconcile("source_coverage", valid, valid))
+
+        # Valid empty COMPLETE row passes
+        empty_spec = replace(spec, source_reported_total=0)
+        empty_ev = dict(base_ev(), retrieved_records=0)
+        valid_empty = (g.source_coverage(self.spark, empty_spec, empty_ev)
+                       .withColumn("coverage_status", F.lit("COMPLETE"))
+                       .withColumn("coverage_complete", F.lit(True))
+                       .withColumn("reason_code", F.lit("verified_empty")))
+        self.assertTrue(reconcile("source_coverage", valid_empty, valid_empty))
+
+        # Negative source_reported_total fails
+        bad = valid.withColumn("source_reported_total", F.lit(-5))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # Negative retrieved_records fails
+        bad = valid.withColumn("retrieved_records", F.lit(-5))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # Inconsistent totals fail
+        bad = valid.withColumn("source_reported_total", F.lit(5)).withColumn(
+            "retrieved_records", F.lit(3))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # NULL source_reported_total fails
+        bad = valid.withColumn("source_reported_total", F.lit(None).cast("bigint"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # NULL retrieved_records fails
+        bad = valid.withColumn("retrieved_records", F.lit(None).cast("bigint"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # NULL planned_pages fails
+        bad = valid.withColumn("planned_pages", F.lit(None).cast("int"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # NULL completed_pages fails
+        bad = valid.withColumn("completed_pages", F.lit(None).cast("int"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # NULL coverage_status fails
+        bad = valid.withColumn("coverage_status", F.lit(None).cast("string"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # coverage_status PARTIAL fails
+        bad = valid.withColumn("coverage_status", F.lit("PARTIAL")).withColumn(
+            "coverage_complete", F.lit(False))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # coverage_complete=False fails
+        bad = valid.withColumn("coverage_complete", F.lit(False))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # planned_pages=0 fails
+        bad = valid.withColumn("planned_pages", F.lit(0)).withColumn(
+            "completed_pages", F.lit(0))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # completed_pages <> planned_pages fails
+        bad = valid.withColumn("completed_pages", F.lit(0))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # reason_code mismatch: zero totals but not verified_empty
+        bad = valid.withColumn("source_reported_total", F.lit(0)).withColumn(
+            "retrieved_records", F.lit(0)).withColumn(
+            "reason_code", F.lit("all_pages_full"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # reason_code mismatch: positive totals but not all_pages_full
+        bad = valid.withColumn("reason_code", F.lit("verified_empty"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+    def test_market_trends_rejects_negative_counts(self):
+        """market_trends reconciliation rejects negative published/first-seen counts."""
+        from data_platform.quality.gold_checks import reconcile
+
+        h = self.jobs.selectExpr("*", "last_seen_at valid_from", "1 version_number")
+        obs = self.jobs.selectExpr("posting_key", "source source_id", "last_seen_at observed_at")
+
+        valid = g.market_trends(h, obs, SPEC, True)
+        self.assertTrue(reconcile("market_trends", valid, valid))
+
+        # Negative published_posting_count fails
+        bad = valid.withColumn("published_posting_count", F.lit(-1))
+        self.assertFalse(reconcile("market_trends", bad, bad))
+
+        # Negative first_observed_posting_count fails
+        bad = valid.withColumn("first_observed_posting_count", F.lit(-1))
+        self.assertFalse(reconcile("market_trends", bad, bad))
+
+        # NULL published_posting_count fails
+        bad = valid.withColumn("published_posting_count", F.lit(None).cast("bigint"))
+        self.assertFalse(reconcile("market_trends", bad, bad))
+
+        # NULL first_observed_posting_count fails
+        bad = valid.withColumn("first_observed_posting_count", F.lit(None).cast("bigint"))
+        self.assertFalse(reconcile("market_trends", bad, bad))
+
+    def test_source_coverage_null_coverage_complete_fails(self):
+        """NULL coverage_complete must fail source_coverage reconciliation (DQ-01)."""
+        from data_platform.quality.gold_checks import reconcile
+        from dataclasses import replace
+
+        spec = replace(SPEC, planned_pages=1, source_reported_total=5, stable_total=True)
+        ev = dict(window_start=SPEC.cutoff.replace(month=2),
+                  window_end=SPEC.cutoff, requests_ok=True,
+                  last_complete_at=SPEC.cutoff, completed_pages=1,
+                  retrieved_records=5)
+
+        valid = g.source_coverage(self.spark, spec, ev)
+        bad = valid.withColumn("coverage_complete", F.lit(None).cast("boolean"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+    def test_market_trends_null_coverage_complete_fails(self):
+        """NULL coverage_complete must fail market_trends reconciliation (DQ-01)."""
+        from data_platform.quality.gold_checks import reconcile
+
+        h = self.jobs.selectExpr("*", "last_seen_at valid_from", "1 version_number")
+        obs = self.jobs.selectExpr("posting_key", "source source_id", "last_seen_at observed_at")
+        valid = g.market_trends(h, obs, SPEC, True)
+        bad = valid.withColumn("coverage_complete", F.lit(None).cast("boolean"))
+        self.assertFalse(reconcile("market_trends", bad, bad))
+
+    def test_source_coverage_null_window_boundaries_fail(self):
+        """NULL window_start, window_end, or last_complete_at must fail reconciliation."""
+        from data_platform.quality.gold_checks import reconcile
+        from dataclasses import replace
+
+        spec = replace(SPEC, planned_pages=1, source_reported_total=5, stable_total=True)
+        ev = dict(window_start=SPEC.cutoff.replace(month=2),
+                  window_end=SPEC.cutoff, requests_ok=True,
+                  last_complete_at=SPEC.cutoff, completed_pages=1,
+                  retrieved_records=5)
+        valid = g.source_coverage(self.spark, spec, ev)
+
+        bad = valid.withColumn("window_start", F.lit(None).cast("timestamp"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        bad = valid.withColumn("window_end", F.lit(None).cast("timestamp"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        bad = valid.withColumn("last_complete_at", F.lit(None).cast("timestamp"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+    def test_source_coverage_invalid_window_ordering_fails(self):
+        """window_start >= window_end must fail reconciliation."""
+        from data_platform.quality.gold_checks import reconcile
+        from dataclasses import replace
+
+        spec = replace(SPEC, planned_pages=1, source_reported_total=5, stable_total=True)
+        ev = dict(window_start=SPEC.cutoff.replace(month=2),
+                  window_end=SPEC.cutoff, requests_ok=True,
+                  last_complete_at=SPEC.cutoff, completed_pages=1,
+                  retrieved_records=5)
+        valid = g.source_coverage(self.spark, spec, ev)
+
+        # window_start == window_end fails
+        bad = valid.withColumn("window_end", F.col("window_start"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # window_start > window_end fails
+        bad = valid.withColumn("window_start", F.col("window_end"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+    def test_source_coverage_retrieved_above_reported_fails(self):
+        """retrieved_records > source_reported_total must fail reconciliation."""
+        from data_platform.quality.gold_checks import reconcile
+        from dataclasses import replace
+
+        spec = replace(SPEC, planned_pages=1, source_reported_total=5, stable_total=True)
+        ev = dict(window_start=SPEC.cutoff.replace(month=2),
+                  window_end=SPEC.cutoff, requests_ok=True,
+                  last_complete_at=SPEC.cutoff, completed_pages=1,
+                  retrieved_records=5)
+        valid = g.source_coverage(self.spark, spec, ev)
+
+        # retrieved above reported
+        bad = valid.withColumn("retrieved_records", F.lit(6))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+    def test_source_coverage_equal_negative_totals_fail(self):
+        """Equal negative source_reported_total and retrieved_records must fail reconciliation."""
+        from data_platform.quality.gold_checks import reconcile
+        from dataclasses import replace
+
+        spec = replace(SPEC, planned_pages=1, source_reported_total=5, stable_total=True)
+        ev = dict(window_start=SPEC.cutoff.replace(month=2),
+                  window_end=SPEC.cutoff, requests_ok=True,
+                  last_complete_at=SPEC.cutoff, completed_pages=1,
+                  retrieved_records=5)
+        valid = g.source_coverage(self.spark, spec, ev)
+
+        # Equal negative totals: -5 == -5 passes the equality check but
+        # source_reported_total < 0 catches it
+        bad = valid.withColumn("source_reported_total", F.lit(-5)).withColumn(
+            "retrieved_records", F.lit(-5))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+    def test_source_coverage_null_reason_code_fails(self):
+        """NULL reason_code must fail reconciliation."""
+        from data_platform.quality.gold_checks import reconcile
+        from dataclasses import replace
+
+        spec = replace(SPEC, planned_pages=1, source_reported_total=5, stable_total=True)
+        ev = dict(window_start=SPEC.cutoff.replace(month=2),
+                  window_end=SPEC.cutoff, requests_ok=True,
+                  last_complete_at=SPEC.cutoff, completed_pages=1,
+                  retrieved_records=5)
+        valid = g.source_coverage(self.spark, spec, ev)
+
+        bad = valid.withColumn("reason_code", F.lit(None).cast("string"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+    def test_source_coverage_bidirectional_mismatch_fails(self):
+        """Candidate/persisted mismatch in both directions must fail reconciliation."""
+        from data_platform.quality.gold_checks import reconcile
+        from dataclasses import replace
+
+        spec = replace(SPEC, planned_pages=1, source_reported_total=5, stable_total=True)
+        ev = dict(window_start=SPEC.cutoff.replace(month=2),
+                  window_end=SPEC.cutoff, requests_ok=True,
+                  last_complete_at=SPEC.cutoff, completed_pages=1,
+                  retrieved_records=5)
+        valid = g.source_coverage(self.spark, spec, ev)
+
+        # Different reason_code between candidate and persisted
+        candidate = valid.withColumn("reason_code", F.lit("all_pages_full"))
+        persisted = valid.withColumn("reason_code", F.lit("verified_empty"))
+        self.assertFalse(reconcile("source_coverage", candidate, persisted))
+
+        # Different source_reported_total between candidate and persisted
+        candidate = valid.withColumn("source_reported_total", F.lit(5))
+        persisted = valid.withColumn("source_reported_total", F.lit(6))
+        self.assertFalse(reconcile("source_coverage", candidate, persisted))
+
+    def test_source_coverage_invalid_coverage_blocks_readiness(self):
+        """Invalid coverage evidence causes reconcile to reject (blocks readiness)."""
+        from data_platform.quality.gold_checks import reconcile
+        from dataclasses import replace
+
+        spec = replace(SPEC, planned_pages=1, source_reported_total=5, stable_total=True)
+        ev = dict(window_start=SPEC.cutoff.replace(month=2),
+                  window_end=SPEC.cutoff, requests_ok=True,
+                  last_complete_at=SPEC.cutoff, completed_pages=1,
+                  retrieved_records=5)
+        valid = g.source_coverage(self.spark, spec, ev)
+
+        # Invalid: negative totals causes reconcile to reject
+        bad = valid.withColumn("source_reported_total", F.lit(-5))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # Invalid: coverage_complete NULL causes reconcile to reject (DQ-01)
+        bad = valid.withColumn("coverage_complete", F.lit(None).cast("boolean"))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # Invalid: retrieved above reported causes reconcile to reject
+        bad = valid.withColumn("retrieved_records", F.lit(6))
+        self.assertFalse(reconcile("source_coverage", bad, bad))
+
+        # Valid coverage passes (controls readiness)
+        self.assertTrue(reconcile("source_coverage", valid, valid))
+
+
+if __name__ == "__main__":
+    unittest.main()

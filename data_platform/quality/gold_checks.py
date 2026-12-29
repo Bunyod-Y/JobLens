@@ -61,14 +61,24 @@ def reconcile(name, candidate, persisted):
         "homepage_metrics": "company_count > posting_count",
         "skill_demand": "posting_count_with_skill > eligible_posting_count OR "
                         "(eligible_posting_count = 0) <> (demand_ratio IS NULL) OR demand_ratio NOT BETWEEN 0 AND 1",
-        "market_trends": "NOT coverage_complete OR published_posting_count IS NULL OR first_observed_posting_count IS NULL",
+        "market_trends": "coverage_complete IS NULL OR NOT coverage_complete OR "
+                         "published_posting_count IS NULL OR first_observed_posting_count IS NULL OR "
+                         "published_posting_count < 0 OR first_observed_posting_count < 0",
         "salary_statistics": "is_suppressed <> (valid_observation_count < 10) OR "
                              "salary_p25 <= 0 OR salary_median <= 0 OR salary_p75 <= 0 OR "
                              "is_suppressed <> (salary_p25 IS NULL) OR is_suppressed <> (salary_median IS NULL) "
                              "OR is_suppressed <> (salary_p75 IS NULL) OR salary_p25 > salary_median OR salary_median > salary_p75",
-        "source_coverage": "NOT coverage_complete OR coverage_status <> 'COMPLETE' OR "
+        "source_coverage": "coverage_complete IS NULL OR NOT coverage_complete OR coverage_status IS NULL OR coverage_status <> 'COMPLETE' OR "
                            "planned_pages IS NULL OR planned_pages <= 0 OR completed_pages IS NULL OR "
-                           "completed_pages <> planned_pages",
+                           "completed_pages <> planned_pages OR "
+                           "source_reported_total IS NULL OR source_reported_total < 0 OR "
+                           "retrieved_records IS NULL OR retrieved_records < 0 OR "
+                           "source_reported_total <> retrieved_records OR "
+                           "window_start IS NULL OR window_end IS NULL OR last_complete_at IS NULL OR "
+                           "window_start >= window_end OR "
+                           "reason_code IS NULL OR "
+                           "(source_reported_total = 0 AND reason_code <> 'verified_empty') OR "
+                           "(source_reported_total > 0 AND reason_code <> 'all_pages_full')",
     }
     if persisted.where(rules[name]).take(1):
         return False
