@@ -179,7 +179,7 @@ export function JobsExplorer() {
     return () => { active = false; };
   }, [attempt]);
 
-  const loadedSnapshot = result?.kind === "ready" ? result.snapshot : undefined;
+  const loadedSnapshot = (result?.kind === "ready" || result?.kind === "stale") ? result.snapshot : undefined;
   useEffect(() => {
     if (!loadedSnapshot) return;
     // Recheck while open and immediately when a suspended tab becomes visible again.
@@ -198,6 +198,7 @@ export function JobsExplorer() {
   const age = loadedSnapshot && freshness(loadedSnapshot, clock);
   const snapshot = age === "expired" ? undefined : loadedSnapshot;
   const expired = result?.kind === "expired" || age === "expired";
+  const usingLastKnownGood = result?.kind === "stale";
 
   return (
     <div className="explorer-layout">
@@ -215,7 +216,10 @@ export function JobsExplorer() {
         {snapshot ? (
           <>
             <p className="snapshot-status">Last updated <time dateTime={snapshot.publishedAt}>{updateFormat.format(new Date(snapshot.publishedAt))} UTC</time></p>
-            {age === "stale" && <p className="notice" role="status">This snapshot is stale. Check the original listing for current availability.</p>}
+            {usingLastKnownGood && result.kind === "stale" && result.reason === "unavailable" && (
+              <p className="notice" role="status">The latest snapshot could not be validated. Showing the last known good snapshot. Check the original listing for current availability.</p>
+            )}
+            {age === "stale" && !usingLastKnownGood && <p className="notice" role="status">This snapshot is stale. Check the original listing for current availability.</p>}
             <JobResults snapshot={snapshot} state={state} />
           </>
         ) : (
