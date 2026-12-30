@@ -2,7 +2,9 @@ import { facetId, facetKeys, type Facets, type Job, type Snapshot } from "./sear
 
 const schemaVersion = 1;
 const freshForMs = 24 * 60 * 60 * 1000;
-const maxPayloadBytes = 2 * 1024 * 1024;
+// One budget for current.json, manifest.json, jobs.json and facets.json together.
+// Same value and scope as MAX_SNAPSHOT_BYTES in data_platform/publishing/exporter.py.
+const maxSnapshotBytes = 2_000_000;
 const maxManifestBytes = 256 * 1024;
 const controlCharPattern = /[\u0000-\u001F\u007F]/;
 
@@ -236,7 +238,7 @@ export function createSnapshotReader(fetchFile: typeof fetch = fetch, now = Date
     return fetchFile(path, { cache, credentials: "same-origin", redirect: "error", signal: AbortSignal.timeout(10000) });
   }
 
-  async function readVersion(pointer: ReturnType<typeof readPointer>): Promise<Snapshot> {
+  async function readVersion(pointer: ReturnType<typeof readPointer>, pointerBytes: number): Promise<Snapshot> {
     const { snapshotId, publishedAt, expiresAt, manifestPath } = pointer;
     const manifestResponse = await request(manifestPath);
     requireValid(manifestResponse.ok, "Manifest fetch failed");
@@ -248,18 +250,20 @@ export function createSnapshotReader(fetchFile: typeof fetch = fetch, now = Date
     if ("coverage" in manifest) validateCoverage(manifest.coverage);
     const sourcePolicies = readSources(manifest.sources);
     const files = object(manifest.files, ["jobs", "facets"]);
+    // Checked on declared sizes before any data file is requested. Each file must then match its size.
+    const declaredBytes = (["jobs", "facets"] as const).map((name) => integer(object(files[name], FILE_KEYS).bytes, 1));
+    const totalBytes = declaredBytes.reduce((sum, bytes) => sum + bytes, pointerBytes + manifestBuffer.byteLength);
+    requireValid(totalBytes <= maxSnapshotBytes, `snapshot ${totalBytes} bytes exceeds ${maxSnapshotBytes} byte limit`);
 
     async function readDataFile(name: "jobs" | "facets") {
       const descriptor = object(files[name], FILE_KEYS);
       const path = `/data/v/${snapshotId}/${name}.json`;
       const bytes = integer(descriptor.bytes, 1);
       requireValid(descriptor.url === path && typeof descriptor.sha256 === "string" && /^[a-f0-9]{64}$/.test(descriptor.sha256), "Invalid file descriptor");
-      requireValid(bytes <= maxPayloadBytes, `snapshot payload ${bytes} bytes exceeds ${maxPayloadBytes} byte limit`);
       const response = await request(path);
       requireValid(response.ok, `${name} fetch failed`);
       const buffer = await response.arrayBuffer();
       requireValid(buffer.byteLength === bytes, `${name} byte count mismatch`);
-      requireValid(buffer.byteLength <= maxPayloadBytes, `snapshot payload ${buffer.byteLength} bytes exceeds ${maxPayloadBytes} byte limit`);
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buffer));
       requireValid(Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("") === descriptor.sha256, `${name} checksum mismatch`);
       const value = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer)), name === "jobs" ? JOBS_KEYS : FACETS_KEYS);
@@ -291,7 +295,7 @@ export function createSnapshotReader(fetchFile: typeof fetch = fetch, now = Date
       }
       const key = pointer.snapshotId;
       if (!versions.has(key)) {
-        versions.set(key, readVersion(pointer).catch((error: unknown) => {
+        versions.set(key, readVersion(pointer, pointerBuffer.byteLength).catch((error: unknown) => {
           versions.delete(key);
           throw error;
         }));

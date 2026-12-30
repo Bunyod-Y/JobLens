@@ -33,7 +33,8 @@ class JobCard:
 
 @dataclass(frozen=True)
 class FacetOption:
-    """One row of Gold filter_options. sort_order orders options; it is never exported."""
+    """One row of Gold filter_options, minus the Gold snapshot_id and translation_key
+    columns. sort_order orders options; it is never exported."""
     facet: str
     value: str
     label: str

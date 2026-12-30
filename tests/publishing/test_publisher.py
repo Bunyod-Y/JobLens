@@ -435,14 +435,16 @@ class PublishSuccess(PublisherCase):
         self.assertEqual(seen["status"], {
             "pointer": None, "guard_holder": f"publish:{SID_A}",
             "records": {SID_A: {"status": "VALIDATED", "expires_at": EXPIRES_AT,
-                                "expired": False, "takedown_pending": False}}})
+                                "expired": False, "takedown_pending": False,
+                                         "purge_pending": False}}})
         self.assertNotIn(seen["token"], repr(seen["status"]))
         before = state(h)
         published = {"pointer": {"snapshot_id": SID_A,
                                  "version": h.local.read(key(POINTER)).version},
                      "guard_holder": None,
                      "records": {SID_A: {"status": "PUBLISHED", "expires_at": EXPIRES_AT,
-                                         "expired": False, "takedown_pending": False}}}
+                                         "expired": False, "takedown_pending": False,
+                                         "purge_pending": False}}}
         self.assertEqual(h.publisher.status(), published)
         h.clock.advance(hours=24, milliseconds=-1)
         self.assertEqual(h.publisher.status(), published)

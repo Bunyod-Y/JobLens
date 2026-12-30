@@ -267,7 +267,7 @@ test("validates strict schema allowlist, NULL required fields, coverage, origins
   expect((await snapshotReaderFor(makeSnapshotFiles({ fileBytes: { jobs: 0 } }).files).read()).kind).toBe("unavailable");
 });
 
-test("rejects oversized jobs payload and declared bytes above 2 MB", async () => {
+test("applies one 2,000,000-byte budget to the four snapshot files together", async () => {
   const bigJobs = Array.from({ length: 4000 }, (_, i) => ({
     row_id: i,
     posting_key: `test_publisher:GB:${String(i).padStart(5, "0")}`,
@@ -281,9 +281,37 @@ test("rejects oversized jobs payload and declared bytes above 2 MB", async () =>
     source_url: `https://publisher.example/listing/${i}`,
   }));
   const { files } = makeSnapshotFiles({ jobs: bigJobs });
-  expect(Buffer.byteLength(files["/data/v/test-v1/jobs.json"])).toBeGreaterThan(2 * 1024 * 1024);
+  expect(Buffer.byteLength(files["/data/v/test-v1/jobs.json"])).toBeGreaterThan(2_000_000);
   expect((await snapshotReaderFor(files).read()).kind).toBe("unavailable");
   expect((await snapshotReaderFor(makeSnapshotFiles({ fileBytes: { jobs: 3_000_000 } }).files).read()).kind).toBe("unavailable");
+
+  // Exactly at the budget loads. One more byte is refused before any data file is requested.
+  const small = makeSnapshotFiles().files;
+  const root = "/data/v/test-v1";
+  const pad = (over: number) => {
+    const files = { ...small };
+    const manifest = JSON.parse(files[`${root}/manifest.json`]);
+    const jobsBody = files[`${root}/jobs.json`];
+    const others = () => ["/data/current.json", `${root}/manifest.json`, `${root}/facets.json`]
+      .reduce((sum, path) => sum + Buffer.byteLength(files[path]), 0);
+    manifest.files.jobs.bytes = 1_000_000; // same number of digits as the final size
+    files[`${root}/manifest.json`] = JSON.stringify(manifest);
+    const body = jobsBody.padEnd(2_000_000 - others() + over, " "); // ASCII, still valid JSON
+    manifest.files.jobs = { ...manifest.files.jobs, bytes: body.length, sha256: createHash("sha256").update(body).digest("hex") };
+    files[`${root}/jobs.json`] = body;
+    files[`${root}/manifest.json`] = JSON.stringify(manifest);
+    expect(others() + body.length).toBe(2_000_000 + over);
+    return files;
+  };
+  expect((await snapshotReaderFor(pad(0)).read()).kind).toBe("ready");
+  const requested: string[] = [];
+  const over = pad(1);
+  const refusing = createSnapshotReader(async (input) => {
+    requested.push(String(input));
+    return new Response(over[String(input)]);
+  }, () => now);
+  expect((await refusing.read()).kind).toBe("unavailable");
+  expect(requested).toEqual(["/data/current.json", `${root}/manifest.json`]);
 });
 
 test("rejects mismatched facet rows and missing required facet options", async () => {
@@ -344,6 +372,32 @@ test("single reader preserves last-known-good on corrupt reload and clears on ex
   expect(await sharedReader.reload()).toEqual({ kind: "expired" });
 });
 
+test("withdrawal and expiry always win over last-known-good", async () => {
+  let files: Record<string, string> | undefined = makeSnapshotFiles({ pointer: { expires_at: "2026-01-06T00:00:00.000Z" } }).files;
+  let clock = Date.parse("2026-01-05T12:00:00Z");
+  const reader = createSnapshotReader(async (input) => {
+    if (!files) throw new TypeError("network down");
+    return String(input) in files ? new Response(files[String(input)]) : new Response(null, { status: 404 });
+  }, () => clock);
+  expect((await reader.read()).kind).toBe("ready");
+
+  // A network failure keeps the unexpired snapshot, only until its own expiry.
+  const published = files;
+  files = undefined;
+  expect((await reader.reload()).kind).toBe("stale");
+  clock = Date.parse("2026-01-06T00:00:00Z");
+  expect(await reader.reload()).toEqual({ kind: "unavailable" });
+
+  // After an explicit withdrawal (no pointer) a later failure must not bring the snapshot back.
+  clock = Date.parse("2026-01-05T12:00:00Z");
+  files = published;
+  expect((await reader.reload()).kind).toBe("ready");
+  files = {};
+  expect(await reader.reload()).toEqual({ kind: "unpublished" });
+  files = undefined;
+  expect(await reader.reload()).toEqual({ kind: "unavailable" });
+});
+
 test("representative near-2MB snapshot validates and filters within 150 ms", async () => {
   const count = 4500;
   const roles = ["data_engineer", "data_analyst", "analytics_engineer"] as const;
@@ -394,8 +448,8 @@ test("representative near-2MB snapshot validates and filters within 150 ms", asy
   const jobsBytes = Buffer.byteLength(files["/data/v/test-v1/jobs.json"]);
   const facetsBytes = Buffer.byteLength(files["/data/v/test-v1/facets.json"]);
   expect(jobsBytes).toBeGreaterThan(1_500_000);
-  expect(jobsBytes).toBeLessThanOrEqual(2 * 1024 * 1024);
-  expect(facetsBytes).toBeLessThanOrEqual(2 * 1024 * 1024);
+  const totalBytes = Object.values(files).reduce((sum, body) => sum + Buffer.byteLength(body), 0);
+  expect(totalBytes).toBeLessThanOrEqual(2_000_000);
 
   const loadStart = performance.now();
   const loaded = await snapshotReaderFor(files).read();

@@ -110,7 +110,8 @@ class UnsupportedCapability(StorageError):
 
 
 class UnsettledWrite(StorageError):
-    """A pointer write failed without a known outcome and may still take effect.
+    """A pointer write, a pointer removal or an artifact upload failed without a known
+    outcome and may still take effect.
 
     The publisher keeps the guard owned: nobody may act until the write is
     known to have landed or to be dead.

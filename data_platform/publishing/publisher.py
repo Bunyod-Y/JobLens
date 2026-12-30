@@ -58,8 +58,8 @@ class PublicationResult:
 class ReconcileReport:
     pointer_snapshot_id: str | None
     actions: tuple
-    withdrawn: tuple = ()        # results of withdrawals the post-activation check made
-    purge_required: bool = False  # reconciliation removed objects that edge caches may still hold
+    withdrawn: tuple = ()        # results of withdrawals this reconciliation completed or made
+    purge_required: bool = False  # a withdrawal still owes a purge of edge caches
 
 
 def _floor_ms(micros):
@@ -126,7 +126,7 @@ class SnapshotPublisher:
         try:
             yield claim
         except UnsettledWrite:
-            raise  # a pointer write may still land: nobody else may act, keep ownership
+            raise  # a write may still land: nobody else may act, keep ownership
         except BaseException:
             # Releasing after a known failure is safe: a repeated write cannot overwrite
             # an artifact (create-only) or a record (revision check), and the pointer
@@ -496,7 +496,8 @@ class SnapshotPublisher:
             return self._reconcile(claim)
 
     def _reconcile(self, claim):
-        actions, finalized, removed = [], False, []
+        actions, finalized, unpublished = [], False, None
+        completed = []  # snapshots whose interrupted withdrawal this reconciliation finishes
         pointer = self._read_pointer()
         records = {record.snapshot_id: record for record in self.registry.list()}
         live_id = None
@@ -523,8 +524,10 @@ class SnapshotPublisher:
                             record, SUPERSEDED, claim,
                             "reconciled: displaced by a late pointer write for a revoked snapshot")
                         actions.append(f"{snapshot_id}: PUBLISHED -> SUPERSEDED")
+                records[live_id] = self._owe_purge(live, claim)
                 self._remove_pointer(pointer, claim)
-                removed.append(self._pointer_key)
+                completed.append(live_id)
+                unpublished = live_id
                 actions.append(f"{live_id}: pointer to a revoked snapshot removed")
                 live_id = None
             elif (live.status, kind) in ((VALIDATED, "publish"), (SUPERSEDED, "rollback")):
@@ -544,6 +547,7 @@ class SnapshotPublisher:
                 records[snapshot_id] = self._transition(
                     record, REVOKED, claim, "reconciled: interrupted revocation completed")
                 actions.append(f"{snapshot_id}: {record.status} -> REVOKED")
+                completed.append(snapshot_id)
                 continue
             if record.status != PUBLISHED:
                 continue
@@ -557,24 +561,33 @@ class SnapshotPublisher:
                 target = record.withdrawal["target_status"]
                 records[snapshot_id] = self._transition(
                     record, target, claim, "reconciled: the withdrawal had removed the pointer")
+                completed.append(snapshot_id)
             else:
                 raise RegistryInconsistent("a PUBLISHED snapshot has no pointer; revoke it")
             actions.append(f"{snapshot_id}: PUBLISHED -> {target}")
         # Last, so that a version that cannot be deleted yet never hides the status repairs.
         for snapshot_id, record in records.items():
             if record.status == REVOKED and self._takedown_pending(record):
-                removed += [storage_key(path) for path in self._takedown(record, claim)]
+                self._takedown(record, claim)
                 actions.append(f"{snapshot_id}: pending takedown completed")
-        purge_required = bool(removed) and self._purge(removed)
-        withdrawn = ()
+                completed.append(snapshot_id)
+        # Every obligation still owed, including one whose purge failed or never ran.
+        owing = {snapshot_id for snapshot_id in records
+                 if self._purge_owed(self.registry.get(snapshot_id))}
+        purge_required = self._discharge_purge(owing, claim)
+        withdrawn = tuple(
+            self._result(self.registry.get(snapshot_id), activated=snapshot_id == unpublished,
+                         purge_required=purge_required and snapshot_id in owing)
+            for snapshot_id in dict.fromkeys(completed))
         if finalized:
             # The interrupted activation never reached its post-activation check.
-            withdrawn = self._enforce_live(claim, "post-activation")
-            if withdrawn:
+            denied = self._enforce_live(claim, "post-activation")
+            if denied:
                 actions += [f"{result.snapshot_id}: withdrawn, rights not confirmed"
-                            for result in withdrawn]
+                            for result in denied]
                 live_id = None
-                purge_required = purge_required or any(result.purge_required for result in withdrawn)
+                withdrawn += denied
+                purge_required = purge_required or any(result.purge_required for result in denied)
         return ReconcileReport(live_id, tuple(actions), withdrawn, purge_required)
 
     def _reconcile_for_withdrawal(self, claim):
@@ -677,22 +690,29 @@ class SnapshotPublisher:
         if record.status == target and not live and (
                 not pending or earlier.get("takedown_completed_at")):
             return self._result(record, activated=False)  # nothing left to do: idempotent
+        keys = {self._pointer_key} if live else set()
+        if pending:
+            keys.update(map(storage_key, self.exporter.version_paths(record.snapshot_id)))
+        if not earlier.get("purge_completed_at"):
+            keys.update(earlier.get("purge_keys", ()))  # still owed from an earlier attempt
+        if target == SUPERSEDED and record.status != PUBLISHED:
+            target = record.status  # never activated in the registry: only the pointer goes
         record = self._save(record, claim, withdrawal={
             "target_status": target, "reason": reason, "intended_at": self._stamp(),
+            "purge_keys": sorted(keys), "purge_completed_at": None,
             "expected_pointer_version": pointer.version if live else None,
             "takedown": pending, "takedown_completed_at": None,
             "guard_generation": claim.generation})
         if live:
             self._retire_stale(record.snapshot_id, claim)  # before the pointer goes: see below
             self._remove_pointer(pointer, claim)
-        if target == SUPERSEDED and record.status != PUBLISHED:
-            target = record.status  # never activated in the registry: only the pointer goes
         if record.status != target:
             record = self._transition(record, target, claim, reason, superseded_by=None)
-        removed = self._takedown(record, claim) if pending else []
-        keys = [storage_key(path) for path in removed] + ([self._pointer_key] if live else [])
+        if pending:
+            self._takedown(record, claim)
+        purge_required = self._discharge_purge([record.snapshot_id], claim)
         return self._result(self.registry.get(record.snapshot_id), activated=live,
-                            purge_required=bool(keys) and self._purge(keys))
+                            purge_required=purge_required)
 
     def _retire_stale(self, withdrawn_id, claim):
         """Nothing is live once the pointer is gone. A record still PUBLISHED from an
@@ -707,6 +727,42 @@ class SnapshotPublisher:
             self._transition(record, SUPERSEDED, claim,
                              "displaced: the live pointer was withdrawn before the registry "
                              "was finalized")
+
+    @staticmethod
+    def _purge_owed(record):
+        """True once a withdrawal took effect and its edge copies are not purged yet."""
+        withdrawal = record.withdrawal or {}
+        if not withdrawal.get("purge_keys") or withdrawal.get("purge_completed_at"):
+            return False
+        # A revocation takes effect at REVOKED. A reversible one leaves PUBLISHED and may
+        # have moved on since, for example to EXPIRED.
+        return record.status == REVOKED or (
+            withdrawal["target_status"] != REVOKED and record.status != PUBLISHED)
+
+    def _owe_purge(self, record, claim):
+        """A pointer landed late on a withdrawn snapshot: its purge is owed (again)."""
+        withdrawal = record.withdrawal or {"target_status": record.status, "takedown": False}
+        owed = [] if withdrawal.get("purge_completed_at") else withdrawal.get("purge_keys", [])
+        if self._pointer_key in owed:
+            return record
+        return self._save(record, claim, withdrawal={
+            **withdrawal, "purge_keys": sorted([*owed, self._pointer_key]),
+            "purge_completed_at": None})
+
+    def _discharge_purge(self, snapshot_ids, claim):
+        """Purge what withdrawals removed. True while the purge is still owed: the
+        obligation stays in the record, so a crash or a failed purge never loses it."""
+        owing = [record for record in map(self.registry.get, sorted(snapshot_ids))
+                 if self._purge_owed(record)]
+        keys = sorted({key for record in owing for key in record.withdrawal["purge_keys"]})
+        if not keys:
+            return False
+        if self._purge(keys):
+            return True
+        for record in owing:
+            self._save(record, claim, withdrawal={**record.withdrawal,
+                                                  "purge_completed_at": self._stamp()})
+        return False
 
     @staticmethod
     def _takedown_pending(record):
@@ -824,5 +880,6 @@ class SnapshotPublisher:
                 "records": {record.snapshot_id: {
                     "status": record.status, "expires_at": record.expires_at,
                     "expired": now_us >= utc_micros(record.expires_at),
-                    "takedown_pending": self._takedown_pending(record)}
+                    "takedown_pending": self._takedown_pending(record),
+                    "purge_pending": self._purge_owed(record)}
                     for record in self.registry.list()}}

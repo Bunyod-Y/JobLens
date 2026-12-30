@@ -12,7 +12,9 @@ import subprocess
 import tempfile
 import unittest
 
+from data_platform.publishing import exporter as ex
 from tests.publishing import support
+from tests.publishing.test_publisher import sized_gold
 
 REPO = Path(__file__).resolve().parents[2]
 READER = Path(os.environ.get("JOBLENS_READER_DIR") or REPO / "web" / "src" / "lib")
@@ -49,6 +51,16 @@ def _compiler():
         if candidate and Path(candidate).is_file():
             return Path(candidate)
     return None
+
+
+class SharedLimits(unittest.TestCase):
+    """The publisher and the browser reader must agree on size limits. No Node needed."""
+
+    def test_size_budgets_are_the_same_on_both_sides(self):
+        source = (READER / "snapshot.ts").read_text(encoding="utf-8")
+        self.assertRegex(source, r"(?m)^const maxSnapshotBytes = 2_000_000;$")
+        self.assertRegex(source, r"(?m)^const maxManifestBytes = 256 \* 1024;$")
+        self.assertEqual((ex.MAX_SNAPSHOT_BYTES, ex.MAX_CONTROL_BYTES), (2_000_000, 256 * 1024))
 
 
 @unittest.skipUnless(shutil.which("node") and _compiler() and (READER / "snapshot.ts").is_file(),
@@ -96,6 +108,15 @@ class BrowserReaderCompatibility(unittest.TestCase):
         pointer = harness.pointer()
         self.assertEqual((seen["publishedAt"], seen["expiresAt"]),
                          (pointer["published_at"], pointer["expires_at"]))
+
+    def test_snapshot_at_the_combined_budget_loads_and_one_byte_more_does_not(self):
+        harness = support.Harness(self, sized_gold(support.RUN_A, ex.MAX_SNAPSHOT_BYTES))
+        harness.publisher.publish(support.RUN_A)
+        self.assertEqual(sum(map(len, harness.files().values())), 2_000_000)
+        self.assertEqual(self.load(harness, "2026-03-01T04:00:00Z")["kind"], "ready")
+        pointer = harness.path("/data/current.json")
+        pointer.write_bytes(pointer.read_bytes() + b" ")  # still the same valid JSON
+        self.assertEqual(self.load(harness, "2026-03-01T04:00:00Z")["kind"], "unavailable")
 
     def test_empty_snapshot_loads(self):
         harness = support.Harness(self, support.make_gold(support.RUN_A, 0))

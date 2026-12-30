@@ -129,7 +129,7 @@ class ReconciledRemovalsReportPurge(HardeningCase):
         report = h.publisher.reconcile()
         self.assertTrue(report.purge_required)
         self.assertEqual((h.record(B).status, h.pointer()), (REVOKED, None))
-        self.assertFalse(h.publisher.reconcile().purge_required)  # nothing left to remove
+        self.assertTrue(h.publisher.reconcile().purge_required)  # owed until a purge succeeds
 
     def test_reconcile_purges_what_it_removed_when_the_adapter_can(self):
         h = self.world(purge=True)
@@ -140,6 +140,90 @@ class ReconciledRemovalsReportPurge(HardeningCase):
         purged = {key for keys in h.storage.purged for key in keys}
         self.assertEqual(purged, {POINTER_KEY, *(storage_key(ex.version_path(B, name))
                                                  for name in ("manifest", "jobs", "facets"))})
+
+    def test_enforce_reports_the_revocation_its_reconciliation_completes(self):
+        # Interrupted before the pointer removal, before the status change and at each file.
+        every = {POINTER_KEY, *(storage_key(ex.version_path(B, name))
+                                for name in ("manifest", "jobs", "facets"))}
+        points = {f"delete {number} {moment}": (number, moment)
+                  for number in (1, 2, 3, 4) for moment in ("before", "after") if (number, moment) != (1, "after")}
+        for purge in (False, True):
+            for label, (number, moment) in points.items():
+                with self.subTest(label, purge=purge):
+                    h = self.world(purge=purge)
+                    h.storage.plan[("delete", h.storage.counts.get("delete", 0) + number)] = moment
+                    with self.assertRaises(support.InjectedFault):
+                        h.publisher.revoke(B, reason="legal takedown")
+                    del h.storage.purged[:]
+                    withdrawn = h.publisher.enforce()
+                    self.assertEqual([(result.snapshot_id, result.status, result.purge_required)
+                                      for result in withdrawn], [(B, REVOKED, not purge)])
+                    self.assertEqual(withdrawn[0].activated, number == 1)
+                    self.assertEqual({key for keys in h.storage.purged for key in keys},
+                                     every if purge else set())
+                    self.assertEqual((h.pointer(), self.statuses(h)), (None, {A: SUPERSEDED, B: REVOKED}))
+                    self.assertFalse([path for path in h.files() if B in path])
+                    self.assertEqual(h.publisher.enforce(), ())  # reported once
+
+    def test_purge_obligation_survives_failed_purges_and_crashes_until_a_purge_succeeds(self):
+        every = {POINTER_KEY, *(storage_key(ex.version_path(B, name))
+                                for name in ("manifest", "jobs", "facets"))}
+
+        def purge_fails(h, broken):
+            broken.side_effect = StorageError("purge API unavailable")
+            return h.publisher.revoke(B, reason="legal takedown")
+
+        def dies_before_the_purge(h, broken):
+            broken.side_effect = KeyboardInterrupt()
+            with self.assertRaises(KeyboardInterrupt):
+                h.publisher.revoke(B, reason="legal takedown")
+
+        for interrupt in (purge_fails, dies_before_the_purge):
+            with self.subTest(interrupt.__name__):
+                h = self.world(purge=True)
+                with mock.patch.object(h.storage, "purge") as broken:
+                    result = interrupt(h, broken)
+                    self.assertTrue(result is None or result.purge_required)
+                    self.assertEqual(self.statuses(h), {A: SUPERSEDED, B: REVOKED})
+                    self.assertTrue(h.publisher.status()["records"][B]["purge_pending"])
+                    broken.side_effect = StorageError("purge API unavailable")
+                    self.assertTrue(h.publisher.reconcile().purge_required)
+                    with self.assertRaises(RollbackRefused):  # an operation that fails after
+                        h.publisher.rollback(B, reason="must stay revoked")  # its reconciliation
+                    self.assertTrue(h.publisher.status()["records"][B]["purge_pending"])
+                del h.storage.purged[:]
+                h.publisher.enforce()  # the purge API is back: the scheduled job settles the debt
+                self.assertEqual({key for keys in h.storage.purged for key in keys}, every)
+                self.assertFalse(h.publisher.status()["records"][B]["purge_pending"])
+                del h.storage.purged[:]
+                self.assertFalse(h.publisher.reconcile().purge_required)
+                self.assertEqual(h.storage.purged, [])
+
+    def test_late_pointer_on_a_purged_revocation_owes_its_purge_again(self):
+        h = self.world(purge=True)
+        pointer = h.local.read(POINTER_KEY).data
+        h.publisher.revoke(B, reason="legal takedown")
+        self.assertFalse(h.publisher.status()["records"][B]["purge_pending"])
+        h.local.replace(POINTER_KEY, pointer, expected_version=None, cache_control=POINTER_CACHE)
+        del h.storage.purged[:]
+        withdrawn = h.publisher.enforce()
+        self.assertEqual([(result.snapshot_id, result.status) for result in withdrawn], [(B, REVOKED)])
+        self.assertEqual(h.storage.purged, [[POINTER_KEY]])
+        self.assertIsNone(h.pointer())
+
+    def test_enforce_reports_a_reversible_withdrawal_its_reconciliation_completes(self):
+        h = self.world()
+        h.authority.fail = RuntimeError("authority unavailable")
+        registry = RefusingRegistry(h.registry, [])
+        registry.refuse = lambda record: record.snapshot_id == B and record.status == SUPERSEDED
+        with self.assertRaises(StorageError):
+            h.new_publisher(registry=registry).enforce()
+        self.assertEqual((h.pointer(), h.record(B).status), (None, PUBLISHED))
+        h.authority.fail = None
+        withdrawn = h.publisher.enforce()
+        self.assertEqual([(result.snapshot_id, result.status, result.purge_required)
+                          for result in withdrawn], [(B, SUPERSEDED, True)])
+        self.assertEqual(h.publisher.rollback(B, reason="rights confirmed").status, PUBLISHED)
 
     def test_an_operation_passes_on_the_purge_flag_of_its_internal_reconciliation(self):
         h = self.world()

@@ -26,9 +26,9 @@ from .urls import PRIVATE_PARAMETER, is_bare_origin, parse_https_url, private_pa
 # Payload budget: 2,000,000 bytes (decimal) of uncompressed UTF-8 for one whole
 # snapshot, that is jobs.json + facets.json + manifest.json + current.json
 # together. A snapshot over budget blocks the publication: listings are never
-# dropped to fit. The Phase 7 frontend reader allows 2 MiB per data file, so
-# everything within this budget also passes there; it additionally limits
-# manifest.json and current.json to 256 KiB each, which is applied here too.
+# dropped to fit. web/src/lib/snapshot.ts applies the same value and scope
+# (maxSnapshotBytes) and also limits manifest.json and current.json to 256 KiB
+# each (maxManifestBytes), as here.
 MAX_SNAPSHOT_BYTES = 2_000_000
 MAX_CONTROL_BYTES = 256 * 1024
 SCHEMA_VERSION = 1
@@ -50,7 +50,7 @@ FACETS_FIELDS = ("schema_version", "snapshot_id", "facets")
 FACET_OPTION_FIELDS = ("id", "label", "rows")
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
-_CONTROL = re.compile(r"[\x00-\x1f\x7f]")  # refused anywhere in text by the Phase 7 frontend reader
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")  # refused anywhere in text by the browser reader
 _COUNTRY = re.compile(r"[A-Z]{2}", re.ASCII)
 _SHA256 = re.compile(r"[a-f0-9]{64}", re.ASCII)
 _FORBIDDEN_NAMES = frozenset({
