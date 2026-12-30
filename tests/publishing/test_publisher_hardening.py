@@ -199,6 +199,40 @@ class ReconciledRemovalsReportPurge(HardeningCase):
                 self.assertFalse(h.publisher.reconcile().purge_required)
                 self.assertEqual(h.storage.purged, [])
 
+    def test_repeated_revoke_reports_the_purge_still_owed_when_its_reconciliation_failed(self):
+        every = [POINTER_KEY, *(storage_key(ex.version_path(B, name))
+                                for name in ("facets", "jobs", "manifest"))]
+
+        def retry(h):
+            """Revoke again; its internal reconciliation fails on a storage read and is passed over."""
+            self.fail_next_read(h)
+            result = h.publisher.revoke(B, reason="again")
+            self.assertEqual((result.status, result.activated), (REVOKED, False))
+            self.assertEqual(result.purge_required, h.publisher.status()["records"][B]["purge_pending"])
+            return result.purge_required
+
+        with self.subTest("storage cannot purge"):
+            h = self.world()
+            self.assertTrue(h.publisher.revoke(B, reason="legal takedown").purge_required)
+            debt = h.record(B).withdrawal
+            self.assertTrue(retry(h))
+            self.assertTrue(retry(h))
+            self.assertEqual(h.record(B).withdrawal, debt)  # the obligation itself is untouched
+        with self.subTest("purge failed, fails again, then succeeds"):
+            h = self.world(purge=True)
+            with mock.patch.object(h.storage, "purge", side_effect=StorageError("purge API unavailable")):
+                self.assertTrue(h.publisher.revoke(B, reason="legal takedown").purge_required)
+                debt = h.record(B).withdrawal
+                self.assertTrue(retry(h))
+                self.assertEqual(h.record(B).withdrawal, debt)
+            del h.storage.purged[:]
+            self.assertFalse(retry(h))
+            self.assertEqual(h.storage.purged, [sorted(every)])
+        with self.subTest("already purged: nothing is owed, purged or written again"):
+            settled = h.record(B)
+            self.assertFalse(retry(h))
+            self.assertEqual((h.storage.purged, h.record(B)), ([sorted(every)], settled))
+
     def test_late_pointer_on_a_purged_revocation_owes_its_purge_again(self):
         h = self.world(purge=True)
         pointer = h.local.read(POINTER_KEY).data

@@ -689,7 +689,10 @@ class SnapshotPublisher:
         pending = takedown or self._takedown_pending(record)
         if record.status == target and not live and (
                 not pending or earlier.get("takedown_completed_at")):
-            return self._result(record, activated=False)  # nothing left to do: idempotent
+            # Nothing left to withdraw. A purge can still be owed: the reconciliation before
+            # this call may have failed and been passed over.
+            purge_required = self._discharge_purge([record.snapshot_id], claim)
+            return self._result(record, activated=False, purge_required=purge_required)
         keys = {self._pointer_key} if live else set()
         if pending:
             keys.update(map(storage_key, self.exporter.version_paths(record.snapshot_id)))
