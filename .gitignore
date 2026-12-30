@@ -1,0 +1,2 @@
+# Databricks bundle state and local variable overrides (workspace, alert address)
+.databricks/

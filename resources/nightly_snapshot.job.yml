@@ -1,0 +1,176 @@
+# Bronze -> Silver -> Gold -> publication rehearsal, one task at a time on serverless.
+# Design and operator runbook: docs/orchestration.md
+resources:
+  jobs:
+    nightly_snapshot:
+      name: joblens-nightly-snapshot
+      description: Nightly test-only build of the synthetic scope. Publishes nothing publicly.
+      tags:
+        project: joblens
+        environment: test
+
+      schedule:
+        quartz_cron_expression: "0 0 3 * * ?"
+        timezone_id: Asia/Tashkent
+        pause_status: PAUSED
+
+      # An overlapping start is skipped, not queued. The admission guard covers other jobs.
+      max_concurrent_runs: 1
+      queue:
+        enabled: false
+      timeout_seconds: 18000
+      performance_target: STANDARD
+
+      email_notifications:
+        on_failure: ${var.alert_emails}
+        no_alert_for_skipped_runs: false
+
+      parameters:
+        # Trigger times are UTC. 03:00 in Tashkent is 22:00 UTC of the previous day.
+        - name: logical_date
+          default: "{{(job.trigger.time + 5.hours).iso_date}}"
+        - name: scope
+          default: "mock:GB:data_engineer"
+        - name: label
+          default: scheduled
+        # Raise only in a repair, to replace a stage that ended without success.
+        - name: generation
+          default: "0"
+
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"
+
+      # Serverless adds its own retries unless disable_auto_optimization is set. Gold has no
+      # retry: after a crash its writer guard stays held until an operator has checked it.
+      tasks:
+        - task_key: open_execution
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          retry_on_timeout: false
+          disable_auto_optimization: true
+          timeout_seconds: 5400  # may have to finish an earlier night's Bronze and Silver run
+          environment_key: default
+          spark_python_task:
+            python_file: ../data_platform/orchestration/run_task.py
+            parameters:
+              - open_execution
+              - "--repo-root=${workspace.file_path}"
+              - "--scope={{job.parameters.scope}}"
+              - "--logical-date={{job.parameters.logical_date}}"
+              - "--label={{job.parameters.label}}"
+              - "--generation={{job.parameters.generation}}"
+              - "--job-run-id={{job.run_id}}"
+              - "--code-commit=${bundle.git.commit}"
+
+        - task_key: ingest_bronze
+          depends_on:
+            - task_key: open_execution
+          max_retries: 2
+          min_retry_interval_millis: 60000
+          retry_on_timeout: false
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          environment_key: default
+          spark_python_task:
+            python_file: ../data_platform/orchestration/run_task.py
+            parameters:
+              - ingest_bronze
+              - "--repo-root=${workspace.file_path}"
+              - "--scope={{job.parameters.scope}}"
+              - "--logical-date={{job.parameters.logical_date}}"
+              - "--label={{job.parameters.label}}"
+              - "--generation={{job.parameters.generation}}"
+              - "--job-run-id={{job.run_id}}"
+              - "--code-commit=${bundle.git.commit}"
+
+        - task_key: transform_silver
+          depends_on:
+            - task_key: ingest_bronze
+          max_retries: 2
+          min_retry_interval_millis: 60000
+          retry_on_timeout: false
+          disable_auto_optimization: true
+          timeout_seconds: 3600
+          environment_key: default
+          spark_python_task:
+            python_file: ../data_platform/orchestration/run_task.py
+            parameters:
+              - transform_silver
+              - "--repo-root=${workspace.file_path}"
+              - "--scope={{job.parameters.scope}}"
+              - "--logical-date={{job.parameters.logical_date}}"
+              - "--label={{job.parameters.label}}"
+              - "--generation={{job.parameters.generation}}"
+              - "--job-run-id={{job.run_id}}"
+              - "--code-commit=${bundle.git.commit}"
+
+        - task_key: build_gold
+          depends_on:
+            - task_key: transform_silver
+          max_retries: 0
+          retry_on_timeout: false
+          disable_auto_optimization: true
+          timeout_seconds: 3600
+          environment_key: default
+          spark_python_task:
+            python_file: ../data_platform/orchestration/run_task.py
+            parameters:
+              - build_gold
+              - "--repo-root=${workspace.file_path}"
+              - "--scope={{job.parameters.scope}}"
+              - "--logical-date={{job.parameters.logical_date}}"
+              - "--label={{job.parameters.label}}"
+              - "--generation={{job.parameters.generation}}"
+              - "--job-run-id={{job.run_id}}"
+              - "--code-commit=${bundle.git.commit}"
+
+        - task_key: rehearse_publication
+          depends_on:
+            - task_key: build_gold
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          retry_on_timeout: false
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          environment_key: default
+          spark_python_task:
+            python_file: ../data_platform/orchestration/run_task.py
+            parameters:
+              - rehearse_publication
+              - "--repo-root=${workspace.file_path}"
+              - "--scope={{job.parameters.scope}}"
+              - "--logical-date={{job.parameters.logical_date}}"
+              - "--label={{job.parameters.label}}"
+              - "--generation={{job.parameters.generation}}"
+              - "--job-run-id={{job.run_id}}"
+              - "--code-commit=${bundle.git.commit}"
+
+        - task_key: close_execution
+          # Fails unless the night is complete: a job run whose last task succeeds counts as
+          # successful even when earlier tasks failed.
+          run_if: ALL_DONE
+          depends_on:
+            - task_key: open_execution
+            - task_key: ingest_bronze
+            - task_key: transform_silver
+            - task_key: build_gold
+            - task_key: rehearse_publication
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          retry_on_timeout: false
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          environment_key: default
+          spark_python_task:
+            python_file: ../data_platform/orchestration/run_task.py
+            parameters:
+              - close_execution
+              - "--repo-root=${workspace.file_path}"
+              - "--scope={{job.parameters.scope}}"
+              - "--logical-date={{job.parameters.logical_date}}"
+              - "--label={{job.parameters.label}}"
+              - "--generation={{job.parameters.generation}}"
+              - "--job-run-id={{job.run_id}}"
+              - "--code-commit=${bundle.git.commit}"
