@@ -8,15 +8,16 @@ const source = "test_publisher";
 const root = "/data/v/test-v1";
 const day = 24 * 60 * 60 * 1000;
 
-function listing(row: number): Job {
-  const country = row % 3 === 0 ? "NL" : "GB";
+function listing(index: number): Job {
+  const num = index + 1;
+  const country = num % 3 === 0 ? "NL" : "GB";
   return {
-    row_id: row, posting_key: `${source}:${country}:${String(row).padStart(2, "0")}`,
-    title: `Fixture Engineer ${row}`, company: row === 1 ? "Needle Company" : "Fixture Company",
+    row_id: index, posting_key: `${source}:${country}:${String(num).padStart(2, "0")}`,
+    title: `Fixture Engineer ${num}`, company: num === 1 ? "Needle Company" : "Fixture Company",
     location: country === "NL" ? "Test Amsterdam" : "Test London", country,
-    role_id: row % 4 === 0 ? "data_analyst" : "data_engineer", mode: row % 2 === 0 ? "remote" : "hybrid",
-    published_at: "2020-01-01T00:00:00.000Z", skill_ids: row % 2 === 0 ? ["sql", "python"] : ["sql"],
-    source, source_url: `${fixtureOrigin}/listing/${row}?tracking=approved`,
+    role_id: num % 4 === 0 ? "data_analyst" : "data_engineer", mode: num % 2 === 0 ? "remote" : "hybrid",
+    published_at: "2020-01-01T00:00:00.000Z", skill_ids: num % 2 === 0 ? ["sql", "python"] : ["sql"],
+    source, source_url: `${fixtureOrigin}/listing/${num}?tracking=approved`,
   };
 }
 
@@ -47,12 +48,12 @@ type FixtureOptions = {
 export function fixtureFiles({ ageDays = 0.25, expired, empty, invalid }: FixtureOptions = {}, now = Date.now()) {
   const publishedAt = new Date(now - ageDays * day).toISOString();
   const expiresAt = new Date(now + (expired ? -0.1 : 2) * day).toISOString();
-  const jobs = empty ? [] : Array.from({ length: 24 }, (_, index) => listing(index + 1));
+  const jobs = empty ? [] : Array.from({ length: 24 }, (_, index) => listing(index));
   const facets = options(jobs);
   if (invalid === "index") facets.role[0].rows.push(1000);
   if (invalid === "link") jobs[0].source_url = "https://unapproved.example/listing";
   const version = { snapshot_id: "test-v1", schema_version: 1 };
-  const jobsBody = JSON.stringify({ ...version, jobs: jobs.map((job) => ({ ...job, unapproved_note: "FIXTURE_PRIVATE" })) });
+  const jobsBody = JSON.stringify({ ...version, jobs });
   const facetsBody = JSON.stringify({ ...version, facets });
   const describe = (name: string, body: string) => ({
     url: `${root}/${name}.json`, bytes: Buffer.byteLength(body),
@@ -60,9 +61,9 @@ export function fixtureFiles({ ageDays = 0.25, expired, empty, invalid }: Fixtur
   });
   const manifest = {
     ...version, published_at: publishedAt,
+    coverage: { countries: ["GB", "NL"], roles: ["data_engineer", "data_analyst"] },
     sources: { [source]: { public_index: invalid !== "source", label: "Fixture Publisher", site_url: fixtureOrigin, link_origins: [fixtureOrigin] } },
-    files: { jobs: describe("jobs", jobsBody), facets: describe("facets", facetsBody), metrics: { url: `${root}/metrics.json` } },
-    unapproved_aggregate: { label: "FIXTURE_PRIVATE" },
+    files: { jobs: describe("jobs", jobsBody), facets: describe("facets", facetsBody) },
   };
   const files: Record<string, string> = {
     "/data/current.json": JSON.stringify({ ...version, schema_version: invalid === "version" ? 9 : 1, manifest_url: `${root}/manifest.json`, published_at: publishedAt, expires_at: expiresAt }),
