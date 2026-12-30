@@ -45,6 +45,17 @@ data_platform/
              idempotent MERGE, resolution lifecycle).
   quality/   Data quality: bronze_checks.py BR-DQ-01..10 and silver_checks.py SL-DQ-01..14;
              critical failures block checkpoint advancement.
+  publishing/ Snapshot publishing core (Phase 7A): exporter.py (format-independent exporter
+             interface, JSON contract v1, consumer-equivalent verification,
+             2,000,000-byte budget per snapshot), canonical.py / schema.py / urls.py (deterministic bytes, strict draft-07
+             validation against contracts/, safe HTTPS links), authorization.py (channels,
+             environment gate, three publication rights, permission lineage), gold_source.py
+             (the only two Gold projections that may be exported), storage.py / guard.py /
+             registry.py (explicit storage contract, separate publisher guard, publication
+             lifecycle; local test adapters only), publisher.py (staging, readback validation,
+             pointer compare-and-swap, reconcile, rollback, revocation), spark_adapters.py
+             (Gold and permission ports; not executed against Databricks in this phase).
+             Stdlib only. Public storage and CDN deployment are not implemented.
 ```
 
 `tests/` (sibling of `data_platform/`) holds `metadata/test_metadata_phase3.py` (META-01..26),
@@ -68,6 +79,7 @@ Catalog `joblens` with schemas `bronze`, `silver`, `gold`, `metadata`, `quaranti
 * Metadata design and engineering rationale: see `docs/metadata_framework.md`. Automated metadata validation: `tests/metadata/test_metadata_phase3.py` (META-01..26).
 * Bronze ingestion design and engineering rationale: see `docs/bronze_ingestion.md` (framework) and `docs/ingestion_recovery.md` (failure boundaries F01..F08, recovery guarantees and their honest limits). Table reference: `docs/table_dictionary.md`.
 * Silver design and rationale: `docs/silver_data_model.md` (data model), `docs/silver_transformations.md` (stage flow and invariants), `docs/scd_type2.md` (versioning semantics), `docs/silver_recovery.md` (crash points S-F01..S-F08 and convergence guarantees).
+* Snapshot publishing design, state machine, storage requirements and open contract questions: `docs/snapshot_publisher.md`. Tests: `python -B -m unittest discover -s tests/publishing -v` from the repository root (no Spark, no network).
 
 ## Reproducing the infrastructure
 
