@@ -170,34 +170,60 @@ export function JobsExplorer() {
 
   useEffect(() => {
     let active = true;
-    const read = attempt ? snapshotReader.reload() : snapshotReader.read();
-    void read.then((loaded) => {
-      if (!active) return;
-      setClock(Date.now());
-      setResult(loaded);
-    });
-    return () => { active = false; };
+    let timer: number | undefined;
+
+    function show(check: Promise<LoadResult>) {
+      void check.then((loaded) => {
+        if (!active) return;
+        setClock(Date.now());
+        setResult(loaded);
+      });
+    }
+    function schedule() {
+      window.clearTimeout(timer);
+      if (document.visibilityState === "visible") timer = window.setTimeout(revalidate, snapshotReader.untilNextCheck());
+    }
+    // Withdrawals reach an open page through current.json: check it while visible, on return and on reconnect.
+    function revalidate() {
+      if (document.visibilityState === "visible") show(snapshotReader.reload());
+      schedule();
+    }
+
+    show(attempt ? snapshotReader.reload() : snapshotReader.read());
+    schedule();
+    document.addEventListener("visibilitychange", revalidate);
+    window.addEventListener("online", revalidate);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", revalidate);
+      window.removeEventListener("online", revalidate);
+    };
   }, [attempt]);
 
   const loadedSnapshot = (result?.kind === "ready" || result?.kind === "stale") ? result.snapshot : undefined;
+  const hideAt = loadedSnapshot && (result?.kind === "stale" ? result.until : Date.parse(loadedSnapshot.expiresAt));
   useEffect(() => {
-    if (!loadedSnapshot) return;
-    // Recheck while open and immediately when a suspended tab becomes visible again.
+    if (hideAt === undefined) return;
+    // The deadline never waits for the network. Recheck while open and when a suspended tab returns.
     const check = () => setClock(Date.now());
-    const lifetime = Date.parse(loadedSnapshot.expiresAt) - Date.now();
-    const expiration = window.setTimeout(check, Math.max(0, Math.min(lifetime, 2 ** 31 - 1)));
+    const remaining = hideAt - Date.now();
+    // Longer delays overflow the browser timer. The interval covers them.
+    const deadline = remaining < 2 ** 31
+      ? window.setTimeout(() => setClock(Math.max(Date.now(), hideAt)), Math.max(0, remaining)) : undefined;
     const interval = window.setInterval(check, 30000);
     document.addEventListener("visibilitychange", check);
     return () => {
       window.clearInterval(interval);
-      window.clearTimeout(expiration);
+      window.clearTimeout(deadline);
       document.removeEventListener("visibilitychange", check);
     };
-  }, [loadedSnapshot]);
+  }, [hideAt]);
 
   const age = loadedSnapshot && freshness(loadedSnapshot, clock);
-  const snapshot = age === "expired" ? undefined : loadedSnapshot;
+  const snapshot = hideAt !== undefined && clock < hideAt ? loadedSnapshot : undefined;
   const expired = result?.kind === "expired" || age === "expired";
+  const unavailable = result?.kind === "unavailable" || (result?.kind === "stale" && !snapshot && !expired);
   const usingLastKnownGood = result?.kind === "stale";
 
   return (
@@ -228,7 +254,7 @@ export function JobsExplorer() {
               <h3>{!result ? "Loading listings…" : result.kind === "unpublished" ? "No published listings yet" : expired ? "Snapshot expired" : "Listings unavailable"}</h3>
               {result?.kind === "unpublished" && <p>Approved job listings will appear here when the first snapshot is published.</p>}
               {expired && <p>The latest snapshot is past its expiry date. Listings will return when an updated snapshot is available.</p>}
-              {result?.kind === "unavailable" && <p>We couldn’t load a valid snapshot. Try again in a moment.</p>}
+              {unavailable && <p>We couldn’t load a valid snapshot. Try again in a moment.</p>}
             </div>
             {result && <button type="button" className="button button-secondary" onClick={() => {
               setResult(undefined);

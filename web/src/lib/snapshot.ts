@@ -2,16 +2,23 @@ import { facetId, facetKeys, type Facets, type Job, type Snapshot } from "./sear
 
 const schemaVersion = 1;
 const freshForMs = 24 * 60 * 60 * 1000;
+// How often an open page checks current.json, and the longest a snapshot may stay visible
+// after a failed check, counted from the last check that confirmed it.
+const checkEveryMs = 5 * 60 * 1000;
+// Every request times out after 10 seconds. An older check belongs to a suspended tab.
+const abandonCheckAfterMs = 60 * 1000;
 // One budget for current.json, manifest.json, jobs.json and facets.json together.
 // Same value and scope as MAX_SNAPSHOT_BYTES in data_platform/publishing/exporter.py.
 const maxSnapshotBytes = 2_000_000;
 const maxManifestBytes = 256 * 1024;
 const controlCharPattern = /[\u0000-\u001F\u007F]/;
 
+type Confirmed = { kind: "unpublished" | "expired" } | { kind: "ready"; snapshot: Snapshot };
 type SnapshotResult =
-  | { kind: "unpublished" | "unavailable" | "expired" }
-  | { kind: "ready"; snapshot: Snapshot }
-  | { kind: "stale"; snapshot: Snapshot; reason: "unavailable" };
+  | Confirmed
+  | { kind: "unavailable" }
+  | { kind: "stale"; snapshot: Snapshot; reason: "unavailable"; until: number };
+type Check = { startedAt: number; done: boolean; result: Promise<SnapshotResult> };
 
 function requireValid(condition: unknown, message = "Invalid public snapshot"): asserts condition {
   if (!condition) throw new Error(message);
@@ -231,8 +238,8 @@ export function freshness(snapshot: Pick<Snapshot, "publishedAt" | "expiresAt">,
 
 export function createSnapshotReader(fetchFile: typeof fetch = fetch, now = Date.now) {
   const versions = new Map<string, Promise<Snapshot>>();
-  let current: Promise<SnapshotResult> | undefined;
-  let lastKnownGood: Snapshot | undefined;
+  let latest: Check | undefined;
+  let lastConfirmed: { snapshot: Snapshot; at: number } | undefined;
 
   function request(path: string, cache: RequestCache = "default") {
     return fetchFile(path, { cache, credentials: "same-origin", redirect: "error", signal: AbortSignal.timeout(10000) });
@@ -278,49 +285,73 @@ export function createSnapshotReader(fetchFile: typeof fetch = fetch, now = Date
     return { id: snapshotId, publishedAt, expiresAt, jobs, facets, sources };
   }
 
-  async function load(): Promise<SnapshotResult> {
-    try {
-      const response = await request("/data/current.json", "no-store");
-      if (response.status === 404) {
-        lastKnownGood = undefined;
-        return { kind: "unpublished" };
-      }
-      requireValid(response.ok, "current.json fetch failed");
-      const pointerBuffer = await response.arrayBuffer();
-      requireValid(pointerBuffer.byteLength > 0 && pointerBuffer.byteLength <= maxManifestBytes, "Pointer size out of bounds");
-      const pointer = readPointer(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pointerBuffer)));
-      if (freshness(pointer, now()) === "expired") {
-        lastKnownGood = undefined;
-        return { kind: "expired" };
-      }
-      const key = pointer.snapshotId;
-      if (!versions.has(key)) {
-        versions.set(key, readVersion(pointer, pointerBuffer.byteLength).catch((error: unknown) => {
-          versions.delete(key);
-          throw error;
-        }));
-      }
-      const snapshot = await versions.get(key);
-      requireValid(snapshot?.publishedAt === pointer.publishedAt && snapshot.expiresAt === pointer.expiresAt, "Snapshot mismatch");
-      lastKnownGood = snapshot;
-      return { kind: "ready", snapshot };
-    } catch {
-      // Serve unexpired last-known-good only on transient/validation failure, never after 404/expiry.
-      if (lastKnownGood && freshness(lastKnownGood, now()) !== "expired") {
-        return { kind: "stale", snapshot: lastKnownGood, reason: "unavailable" };
-      }
-      lastKnownGood = undefined;
-      return { kind: "unavailable" };
+  /** What current.json says now. Throws when it, or the version it names, cannot be validated. */
+  async function fetchCurrent(): Promise<Confirmed> {
+    // no-cache always asks the server, and lets it answer 304 when it sent a validator.
+    const response = await request("/data/current.json", "no-cache");
+    if (response.status === 404) return { kind: "unpublished" };
+    requireValid(response.ok, "current.json fetch failed");
+    const pointerBuffer = await response.arrayBuffer();
+    requireValid(pointerBuffer.byteLength > 0 && pointerBuffer.byteLength <= maxManifestBytes, "Pointer size out of bounds");
+    const pointer = readPointer(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pointerBuffer)));
+    if (freshness(pointer, now()) === "expired") return { kind: "expired" };
+    const key = pointer.snapshotId;
+    if (!versions.has(key)) {
+      versions.set(key, readVersion(pointer, pointerBuffer.byteLength).catch((error: unknown) => {
+        versions.delete(key);
+        throw error;
+      }));
     }
+    const snapshot = await versions.get(key);
+    requireValid(snapshot?.publishedAt === pointer.publishedAt && snapshot.expiresAt === pointer.expiresAt, "Snapshot mismatch");
+    return { kind: "ready", snapshot };
   }
 
+  function settle(confirmed: Confirmed | undefined, startedAt: number): SnapshotResult {
+    // An answer that arrives this late (a suspended tab) no longer confirms anything.
+    if (confirmed && now() - startedAt < checkEveryMs) {
+      lastConfirmed = undefined;
+      if (confirmed.kind === "ready") {
+        lastConfirmed = { snapshot: confirmed.snapshot, at: startedAt };
+        // A page can stay open across many publications: keep only the current one.
+        for (const key of versions.keys()) if (key !== confirmed.snapshot.id) versions.delete(key);
+      }
+      return confirmed;
+    }
+    // Fall back only after a failed check, never after a withdrawal or expiry, and only briefly.
+    if (lastConfirmed) {
+      const { snapshot, at } = lastConfirmed;
+      const until = Math.min(at + checkEveryMs, Date.parse(snapshot.expiresAt));
+      if (now() >= at && now() < until) return { kind: "stale", snapshot, reason: "unavailable", until };
+    }
+    lastConfirmed = undefined;
+    return { kind: "unavailable" };
+  }
+
+  /** One check at a time. A newer check replaces an abandoned one, whose answer is then ignored. */
+  function check() {
+    const startedAt = now();
+    if (latest && !latest.done && Math.abs(startedAt - latest.startedAt) < abandonCheckAfterMs) return latest.result;
+    const started: Check = {
+      startedAt,
+      done: false,
+      result: fetchCurrent().catch(() => undefined).then((confirmed) => {
+        started.done = true;
+        return latest && latest !== started ? latest.result : settle(confirmed, startedAt);
+      }),
+    };
+    latest = started;
+    return started.result;
+  }
+
+  const untilNextCheck = () => (latest ? Math.min(checkEveryMs, Math.max(0, latest.startedAt + checkEveryMs - now())) : 0);
+
   return {
-    read: () => (current ??= load()),
-    reload: async () => {
-      const result = await load();
-      current = Promise.resolve(result);
-      return result;
-    },
+    /** The latest answer while it is current, otherwise a new check. */
+    read: () => (latest && (!latest.done || untilNextCheck() > 0) ? latest.result : check()),
+    /** Checks current.json again. An unchanged snapshot is not downloaded again. */
+    reload: check,
+    untilNextCheck,
   };
 }
 

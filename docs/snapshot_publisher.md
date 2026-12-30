@@ -314,7 +314,7 @@ What remains: a bounded window. Between the preflight check and the post-activat
 * The pointer is written with `no-store`.
 * `storage.purge()` is called only when the adapter declares the capability; otherwise results carry `purge_required=True`. A purge reaches CDN edges. It never reaches a browser cache or a copy someone already downloaded.
 * `expires_at` is a hint the reader enforces. It is not access control: a version file remains fetchable by URL until it is deleted.
-* A reader session that already loaded a snapshot keeps showing it until it reads the pointer again.
+* A reader session that already loaded a snapshot keeps showing it until it reads the pointer again. An open jobs page does that every 5 minutes while visible, and when the tab returns or the network reconnects. If a check fails, the listings stay for at most 5 minutes after the last check that confirmed them. Expiry is enforced by the page's own clock.
 * The local adapter stores no cache headers and has no edges, so none of this is exercised here beyond the values passed to the adapter.
 
 ## 7. Ownership
