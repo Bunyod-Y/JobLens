@@ -101,29 +101,6 @@ class SyntheticSource(unittest.TestCase):
             self.assertLess(posting["created"], "2026-12-30T19:00:00Z")  # midnight in Tashkent
 
 
-class JobRunProof(unittest.TestCase):
-    def ask(self, **run):
-        client = SimpleNamespace(jobs=SimpleNamespace(get_run=lambda run_id: SimpleNamespace(**run)))
-        module = SimpleNamespace(WorkspaceClient=lambda: client)
-        with mock.patch.dict("sys.modules", {"databricks": SimpleNamespace(sdk=module), "databricks.sdk": module}):
-            return stages.job_run_ended("7")
-
-    def test_only_an_ended_run_counts(self):
-        enum = lambda value: SimpleNamespace(value=value)
-        for state_name, ended in (("TERMINATED", True), ("RUNNING", False), ("TERMINATING", False),
-                                  ("QUEUED", False), ("PENDING", False), ("BLOCKED", False)):
-            with self.subTest(state=state_name):
-                self.assertIs(self.ask(run_id=7, status=SimpleNamespace(state=enum(state_name)), state=None), ended)
-        for legacy, ended in (("TERMINATED", True), ("SKIPPED", True), ("INTERNAL_ERROR", True), ("RUNNING", False)):
-            with self.subTest(legacy=legacy):
-                self.assertIs(self.ask(run_id=7, state=SimpleNamespace(life_cycle_state=enum(legacy))), ended)
-        self.assertIs(self.ask(run_id=7), False)
-
-    def test_an_answer_for_another_run_is_no_proof(self):
-        with self.assertRaises(RuntimeError):
-            self.ask(run_id=8, status=SimpleNamespace(state="TERMINATED"))
-
-
 class Rehearsal(unittest.TestCase):
     def test_the_real_publisher_runs_on_the_test_channel_with_a_30_hour_expiry(self):
         from tests.publishing import support
@@ -157,14 +134,17 @@ class SetupScripts(unittest.TestCase):
             for statement in self.statements(name):
                 code = re.sub(r"--[^\n]*", "", statement).strip()
                 with self.subTest(name=name, statement=code[:60]):
-                    self.assertRegex(code, r"\A(CREATE TABLE IF NOT EXISTS|INSERT INTO) joblens\.test\.metadata_")
+                    self.assertRegex(code, r"\A(CREATE TABLE IF NOT EXISTS|INSERT INTO|ALTER TABLE) joblens\.test\.metadata_")
+                    if code.startswith("ALTER"):
+                        self.assertRegex(code, r"\AALTER TABLE joblens\.test\.metadata_(pipeline_executions|"
+                                               r"orchestration_guard) ADD CONSTRAINT valid_\w+ CHECK \(")
                     self.assertFalse(re.findall(r"joblens\.(?!test\.metadata_)", code))
                     if code.startswith("INSERT"):
                         self.assertIn("WHERE NOT EXISTS", code)
 
     def test_table_columns_match_the_store(self):
         executions, guard = (re.sub(r"--[^\n]*", "", statement)
-                             for statement in self.statements("17_orchestration_test.sql"))
+                             for statement in self.statements("17_orchestration_test.sql")[:2])
         body = executions[executions.index("(") + 1:executions.rindex(") USING")]
         body = re.sub(r"COMMENT '[^']*'", "", body)
         columns = [part.split()[0] for part in body.split(",") if part.strip()]
@@ -240,7 +220,7 @@ class EntryPoint(unittest.TestCase):
             result = subprocess.run([sys.executable, "-B", str(ROOT / "data_platform" / "orchestration" / "run_task.py"),
                                      *arguments], cwd=elsewhere, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("InvalidParameters", result.stderr)  # imported from --repo-root and really ran
+        self.assertIn("ScopeNotConfigured", result.stderr)  # imported from --repo-root and really ran
 
     def test_unknown_tasks_and_parameters_start_nothing(self):
         with mock.patch.object(run_task, "session", side_effect=AssertionError("no session expected")):

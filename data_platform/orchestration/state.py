@@ -2,7 +2,7 @@
 
 ``metadata_pipeline_executions`` holds one row per logical night and
 ``metadata_orchestration_guard`` one row that admits a single execution at a
-time. Setup script 17 defines both. They are not among the tables Gold pins,
+time. Its generation only grows and orders the nights. Setup script 17 defines both. They are not among the tables Gold pins,
 so writing them cannot disturb a Gold capture.
 
 Only the admitted execution writes an execution row. Every write is one
@@ -14,11 +14,13 @@ from datetime import datetime, timezone
 import json
 from uuid import uuid4
 
+from .termination import canonical_job_run_id
+
 OPEN = "OPEN"                                # admitted; stages may write
-INTERRUPTED = "INTERRUPTED"                  # closed while a stage run was unfinished
-FAILED = "FAILED"                            # closed; every started stage run is terminal
+INTERRUPTED = "INTERRUPTED"                  # an outcome is unsettled; the guard stays with it
+FAILED = "FAILED"                            # settled without success
 COMPLETE = "COMPLETE"                        # every stage succeeded
-RECOVERED_DATA_ONLY = "RECOVERED_DATA_ONLY"  # a later night finished its data; never resumes
+RECOVERED_DATA_ONLY = "RECOVERED_DATA_ONLY"  # a later night finished and verified its data
 
 UNFINISHED_RUNS = ("CREATED", "RUNNING")
 RESOURCE = "orchestration"
@@ -28,9 +30,9 @@ _TEXT = ("execution_id", "pipeline_name", "scope_id", "logical_date", "label", "
          "job_run_id", "code_commit", "config_sha256", "bronze_run_id", "silver_run_id",
          "gold_run_id", "error_code", "write_token")
 _JSON = ("generations_json", "plan_json", "publication_json")
-_COLUMNS = (*_TEXT, *_JSON, "revision")
+_COLUMNS = (*_TEXT, *_JSON, "admission_sequence", "revision")
 _IMMUTABLE = {"execution_id", "pipeline_name", "scope_id", "logical_date", "label",
-              "config_sha256", "revision", "write_token"}
+              "config_sha256", "admission_sequence", "revision", "write_token"}
 
 
 class StateConflict(RuntimeError):
@@ -48,6 +50,7 @@ class ExecutionRow:
     job_run_id: str
     code_commit: str
     config_sha256: str
+    admission_sequence: int    # guard generation of the first admission; orders nights
     bronze_run_id: str = None
     silver_run_id: str = None
     gold_run_id: str = None
@@ -82,6 +85,12 @@ def _load(text):
     return None if text is None else json.loads(text)
 
 
+def valid_plan(plan):
+    """A usable page plan: at least one page and a known, nonnegative total."""
+    return (isinstance(plan, dict) and type(plan.get("pages")) is int and plan["pages"] > 0
+            and type(plan.get("total")) is int and plan["total"] >= 0)
+
+
 def _value(name, value):
     """A named parameter, or a literal NULL: an untyped NULL parameter has no column type."""
     return "NULL" if value is None else f":{name}"
@@ -105,9 +114,10 @@ class Store:
 
     def _rows(self, where, **args):
         found = self._sql(f"SELECT {', '.join(_COLUMNS)} FROM {self._name('pipeline_executions')} "
-                          f"WHERE {where} ORDER BY created_at, execution_id", **args)
+                          f"WHERE {where} ORDER BY admission_sequence, execution_id", **args)
         return [ExecutionRow(
             **{name: row[name] for name in _TEXT}, revision=row["revision"],
+            admission_sequence=row["admission_sequence"],
             generations=_load(row["generations_json"]) or {}, plan=_load(row["plan_json"]),
             publication=_load(row["publication_json"])) for row in found]
 
@@ -123,26 +133,29 @@ class Store:
     def find_by_run(self, run_id):
         return self._one("bronze_run_id = :id OR silver_run_id = :id OR gold_run_id = :id", id=run_id)
 
-    def unfinished(self, scope_id):
-        return self._rows("scope_id = :scope AND status IN (:open, :interrupted)",
-                          scope=scope_id, open=OPEN, interrupted=INTERRUPTED)
+    def unfinished(self):
+        """Open or interrupted nights of every scope, configured or not, oldest first."""
+        return self._rows("status IN (:open, :interrupted)", open=OPEN, interrupted=INTERRUPTED)
 
     def has_later(self, row):
         """True when another night of the scope was admitted after this one."""
-        rows = self._rows("scope_id = :scope", scope=row.scope_id)
-        return bool(rows) and rows[-1].execution_id != row.execution_id
+        return bool(self._rows("scope_id = :scope AND admission_sequence > :sequence",
+                               scope=row.scope_id, sequence=row.admission_sequence))
 
     def create(self, row):
+        """Insert a new night. Its sequence must exceed every stored one."""
         token, now = uuid4().hex, self._now_us()
         values = {name: getattr(row, name) for name in _TEXT}
         values.update(write_token=token, generations_json=_dump(row.generations),
-                      plan_json=_dump(row.plan), publication_json=_dump(row.publication), revision=1)
+                      plan_json=_dump(row.plan), publication_json=_dump(row.publication),
+                      admission_sequence=row.admission_sequence, revision=1)
         table = self._name("pipeline_executions")
         self._sql(
             f"INSERT INTO {table} ({', '.join(_COLUMNS)}, created_at, updated_at) "
             f"SELECT {', '.join(_value(name, values[name]) for name in _COLUMNS)}, "
             f"timestamp_micros(:now), timestamp_micros(:now) "
-            f"WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE execution_id = :execution_id)",
+            f"WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE execution_id = :execution_id "
+            f"OR admission_sequence >= :admission_sequence)",
             now=now, **{name: value for name, value in values.items() if value is not None})
         return self._confirm(row.execution_id, token)
 
@@ -173,13 +186,16 @@ class Store:
     # ----- admission guard ------------------------------------------------------------
 
     def guard(self):
-        rows = self._sql("SELECT resource, generation, execution_id, job_run_id, reviews_json "
+        rows = self._sql("SELECT resource, generation, execution_id, job_run_id, acquired_at, reviews_json "
                          f"FROM {self._name('orchestration_guard')} LIMIT 2")
         if len(rows) != 1 or rows[0]["resource"] != RESOURCE:
             raise StateConflict("the orchestration guard is missing or not a single row")
         row = rows[0]
-        if (row["execution_id"] is None) != (row["job_run_id"] is None):
-            raise StateConflict("the orchestration guard has an incomplete owner")
+        owner = [row[name] is None for name in ("execution_id", "job_run_id", "acquired_at")]
+        if any(owner) != all(owner) or type(row["generation"]) is not int or row["generation"] < 0:
+            raise StateConflict("the orchestration guard has an incomplete owner or generation")
+        if not all(owner) and not canonical_job_run_id(row["job_run_id"]):
+            raise StateConflict("the orchestration guard names an invalid job run")
         return Guard(row["generation"], row["execution_id"], row["job_run_id"],
                      _load(row["reviews_json"]) or {})
 
@@ -205,37 +221,67 @@ class Store:
             f"AND execution_id = :execution AND job_run_id = :job",
             resource=RESOURCE, generation=held.generation, execution=held.execution_id,
             job=held.job_run_id)
-        if self.guard().generation <= held.generation:
+        now = self.guard()
+        if (now.execution_id, now.job_run_id) == (held.execution_id, held.job_run_id):
             raise StateConflict("release of the orchestration guard was not confirmed")
 
+    def hand_back(self, held, previous):
+        """Undo a takeover whose proof did not hold: the earlier owner may still be writing."""
+        self._sql(
+            f"UPDATE {self._name('orchestration_guard')} SET generation = generation + 1, "
+            f"execution_id = :execution, job_run_id = :job, acquired_at = timestamp_micros(:now) "
+            f"WHERE resource = :resource AND generation = :generation "
+            f"AND execution_id = :mine AND job_run_id = :my_job",
+            execution=previous.execution_id, job=previous.job_run_id, now=self._now_us(),
+            resource=RESOURCE, generation=held.generation, mine=held.execution_id,
+            my_job=held.job_run_id)
+        now = self.guard()
+        if (now.execution_id, now.job_run_id) != (previous.execution_id, previous.job_run_id):
+            raise StateConflict("the orchestration guard was not handed back")
+
     def record_review(self, run_id, note):
-        """Operator step: a critical Bronze failure was reviewed and later nights may run."""
+        """Operator step: a critical Bronze failure was reviewed and later nights may run.
+
+        Accepts exactly the runs that block a configured scope. Silver writes the same
+        error code, so the code alone does not identify a Bronze run.
+        """
+        from .context import SCOPES
         if not isinstance(note, str) or not note.strip():
             raise ValueError("a review needs a note")
-        run = self.stage_run(run_id)
-        if run is None or (run["status"], run["error_code"]) != ("FAILED", CRITICAL_BRONZE_FAILURE):
-            raise ValueError("not a Bronze run with a critical quality failure")
+        if not any(run_id in self.critical_bronze_failures(scope) for scope in SCOPES.values()):
+            raise ValueError("not a Bronze run of a configured scope with a critical quality failure")
         seen = self.guard()
         if not seen.free:
             raise StateConflict("an execution is admitted; review after it has closed")
-        self._state(seen, run_id, note)
+        self._state(seen, run_id, {"note": note.strip()})
 
-    def record_job_run_ended(self, job_run_id, note):
-        """Operator step for a job run that Databricks no longer knows: it certainly ended.
+    def record_termination(self, job_run_id, *, termination_record, statement_history, operator,
+                           approval, terminated, outstanding_statements):
+        """Operator step: independent proof that a job run ended and sent no open statement.
 
-        Used only when the Jobs API cannot answer. It never overrules an answer.
+        Same evidence as the Gold ownership runbook asks for. It is used only where the
+        APIs cannot give the proof: the run is no longer known, or it is terminated but
+        its statements cannot be listed. It never overrules an active run, an open
+        statement or a service that did not answer.
         """
-        if not isinstance(note, str) or not note.strip():
-            raise ValueError("the statement needs a note")
-        if not isinstance(job_run_id, str) or not job_run_id.isdecimal():
-            raise ValueError("not a job run id")
+        texts = dict(termination_record=termination_record, statement_history=statement_history,
+                     operator=operator, approval=approval)
+        if not all(isinstance(text, str) and text.strip() for text in texts.values()):
+            raise ValueError("every reference of the statement is required")
+        if terminated is not True or type(outstanding_statements) is not int or outstanding_statements != 0:
+            raise ValueError("only a terminated run without outstanding statements can be stated")
+        if not canonical_job_run_id(job_run_id):
+            raise ValueError("not a canonical job run id")
         seen = self.guard()
         if not seen.free and seen.job_run_id != job_run_id:
             raise StateConflict("another job run is admitted; wait until it has closed")
-        self._state(seen, f"job_run:{job_run_id}", note)
+        self._state(seen, f"job_run:{job_run_id}", {name: text.strip() for name, text in texts.items()})
 
-    def _state(self, seen, key, note):
-        entry = {"note": note.strip(), "at_us": self._now_us()}
+    def termination_statement(self, job_run_id):
+        return self.guard().reviews.get(f"job_run:{job_run_id}")
+
+    def _state(self, seen, key, body):
+        entry = {**body, "at_us": self._now_us()}
         self._sql(
             f"UPDATE {self._name('orchestration_guard')} SET generation = generation + 1, "
             f"reviews_json = :reviews WHERE resource = :resource AND generation = :generation",
@@ -263,10 +309,10 @@ class Store:
         return rows[0] if rows else None
 
     def open_runs(self, scope):
-        """Unfinished runs of the source and country, oldest first. Each blocks Gold."""
+        """Unfinished runs of the source and country. Each blocks Gold."""
         return self._runs(
             "source_id = :source AND country_code = :country AND status IN (:created, :running) "
-            "ORDER BY started_at, run_id", source=scope.source_id, country=scope.country_code,
+            "ORDER BY run_id", source=scope.source_id, country=scope.country_code,
             created=UNFINISHED_RUNS[0], running=UNFINISHED_RUNS[1])
 
     def critical_bronze_failures(self, scope):
@@ -275,16 +321,37 @@ class Store:
             "AND error_code = :code AND role_id NOT IN ('silver', 'gold') ORDER BY run_id",
             source=scope.source_id, country=scope.country_code, code=CRITICAL_BRONZE_FAILURE)]
 
-    def requests_complete(self, run_id, pages):
-        """True when the run has one successful attempt per page and no other attempt.
+    # Page number exactly as Gold reads it: a JSON integer, nothing coerced from text.
+    _PAGE = ("CASE WHEN schema_of_variant(variant_get(request_params, '$.page', 'variant')) = 'BIGINT' "
+             "THEN try_variant_get(request_params, '$.page', 'int') END")
+
+    def requests_complete(self, run_id, plan, scope):
+        """True when the manifest proves the whole plan: one successful attempt per page.
 
         Gold accepts nothing else as coverage evidence. A crash during a page request
         leaves a SKIPPED attempt behind, although the recovered run ends SUCCESS.
         """
-        rows = self._sql(f"SELECT request_status, records_received FROM {self._name('query_manifests')} "
-                         "WHERE run_id = :id", id=run_id)
-        return len(rows) == pages and all(
-            row["request_status"] == "SUCCESS" and row["records_received"] is not None for row in rows)
+        if not valid_plan(plan):
+            return False
+        rows = self._sql(f"SELECT source_id, scope_id, request_status, records_received, {self._PAGE} AS page "
+                         f"FROM {self._name('query_manifests')} WHERE run_id = :id", id=run_id)
+        return (all(row["source_id"] == scope.source_id and row["scope_id"] == scope.scope_id
+                    and row["request_status"] == "SUCCESS" and type(row["page"]) is int
+                    and type(row["records_received"]) is int and row["records_received"] >= 0
+                    for row in rows)
+                and sorted(row["page"] for row in rows) == list(range(1, plan["pages"] + 1))
+                and sum(row["records_received"] for row in rows) == plan["total"])
+
+    def checks_passed(self, run_id, stage):
+        """True when every required critical check of a Bronze or Silver run passed exactly once."""
+        from data_platform.quality import bronze_checks, silver_checks
+        required = {"bronze": bronze_checks, "silver": silver_checks}[stage].CRITICAL_CHECKS
+        rows = self._sql(f"SELECT check_id, severity, result_status FROM {self._name('data_quality_results')} "
+                         "WHERE run_id = :id AND layer = :layer", id=run_id, layer=stage)
+        found = [row["check_id"] for row in rows]
+        return (all(found.count(check) == 1 for check in required)
+                and all(row["result_status"] == "PASS" for row in rows
+                        if row["severity"] == "CRITICAL" or row["check_id"] in required))
 
     def checkpoint_run(self, scope_id):
         rows = self._sql(f"SELECT last_successful_run_id FROM {self._name('checkpoints')} "
@@ -293,7 +360,11 @@ class Store:
 
     def gold_owner(self):
         """Run id that holds the Gold writer guard, or None. The guard itself is Gold's."""
-        rows = self._sql(f"SELECT owner, run_id FROM {self._name('gold_writer_guard')} LIMIT 2")
-        if len(rows) != 1:
-            raise StateConflict("the Gold writer guard is missing or not a single row")
+        rows = self._sql("SELECT resource, generation, owner, run_id, acquired_at "
+                         f"FROM {self._name('gold_writer_guard')} LIMIT 2")
+        if len(rows) != 1 or rows[0]["resource"] != "gold":
+            raise StateConflict("the Gold writer guard is missing, foreign or not a single row")
+        empty = [rows[0][name] is None for name in ("owner", "run_id", "acquired_at")]
+        if any(empty) != all(empty) or type(rows[0]["generation"]) is not int or rows[0]["generation"] < 0:
+            raise StateConflict("the Gold writer guard has an incomplete owner or generation")
         return None if rows[0]["owner"] is None else rows[0]["run_id"]

@@ -62,7 +62,7 @@ class CompleteNight(unittest.TestCase):
             def changing(*args):
                 found = plan(*args)
                 plans.append(found)
-                found.total_available += len(plans) - 1
+                found.total_available += len(plans) > 2  # grows after the fetch
                 return found
             source.plan_pages = changing
             return source
@@ -93,7 +93,7 @@ class Outcomes(unittest.TestCase):
         cases = {"SUCCESS": (None, st.COMPLETE), "PARTIAL": (StageFailed, st.FAILED),
                  "FAILED": (StageFailed, st.FAILED), "BLOCKED": (StageFailed, st.FAILED),
                  "CANCELLED": (StageFailed, st.FAILED), "OPEN": (StageUnfinished, st.INTERRUPTED),
-                 "CRASH": (RuntimeError, st.INTERRUPTED), "LOST": (RuntimeError, st.FAILED)}
+                 "CRASH": (RuntimeError, st.INTERRUPTED), "LOST": (RuntimeError, st.INTERRUPTED)}
         tasks = {"bronze": "ingest_bronze", "silver": "transform_silver", "gold": "build_gold"}
         for stage, task in tasks.items():
             for outcome, (error, status) in cases.items():
@@ -102,7 +102,8 @@ class Outcomes(unittest.TestCase):
                     world.script[stage] = [outcome]
                     errors = world.night()
                     self.assertEqual(world.row().status, status)
-                    self.assertTrue(world.store.guard().free)
+                    # Ownership is kept exactly while something may still write.
+                    self.assertEqual(world.store.guard().free, status != st.INTERRUPTED)
                     if error is None:
                         self.assertEqual(errors, {})
                         continue
@@ -244,17 +245,17 @@ class RetryAndRepair(unittest.TestCase):
         self.world.script["gold"] = ["CRASH"]
         self.world.night()
         gold = self.world.row().gold_run_id
-        self.world.spark.run("UPDATE metadata_gold_writer_guard SET owner='t', run_id=:r", r=gold)
+        self.world.hold_gold(gold)
         self.assertIsInstance(self.world.night(tasks=("build_gold",))["build_gold"], Refused)
         self.assertEqual(len(self.world.called("gold")), 1)
-        self.world.spark.run("UPDATE metadata_gold_writer_guard SET owner=NULL, run_id=NULL")
+        self.world.hold_gold(None)
         self.assertEqual(self.world.night(tasks=("build_gold", "rehearse_publication")), {})
         self.assertEqual({call[1] for call in self.world.called("gold")}, {gold})
 
     def test_changed_configuration_is_refused(self):
         self.world.script["silver"] = ["CRASH"]
         self.world.night()
-        self.world.spark.run("UPDATE metadata_pipeline_executions SET config_sha256='old'")
+        self.world.spark.run("UPDATE metadata_pipeline_executions SET config_sha256=:c", c="0" * 64)
         self.assertIsInstance(self.world.night(tasks=("transform_silver",))["transform_silver"], Refused)
 
     def test_closing_can_be_retried_after_a_crash_between_verdict_and_release(self):
@@ -291,11 +292,11 @@ class Overlap(unittest.TestCase):
         self.assertEqual((self.world.row().status, self.world.row().job_run_id), (st.OPEN, "1"))
 
     def test_admission_moves_on_only_with_proof_that_the_owner_ended(self):
-        self.world.ended = None  # the Jobs API cannot answer
         self.assertIsInstance(self.world.night(label="manual", job="2")["open_execution"], Refused)
         self.world.ended = {"1"}
         self.assertEqual(self.world.night(label="manual", job="2"), {})
-        self.assertEqual(self.world.row().status, st.RECOVERED_DATA_ONLY)
+        # That night never ran Bronze. It is closed, but it recovered no data.
+        self.assertEqual((self.world.row().status, self.world.row().error_code), (st.FAILED, "bronze_not_run"))
 
     def test_the_owner_is_asked_again_after_admission(self):
         self.world.ended = {"1"}
@@ -305,7 +306,8 @@ class Overlap(unittest.TestCase):
         self.world.spark.before = repaired
         with self.assertRaises(Refused):
             self.world.task("open_execution", job="2")
-        self.assertEqual((self.world.row().job_run_id, self.world.store.guard().free), ("1", True))
+        # Handed back, not freed: job run 1 may be writing again.
+        self.assertEqual((self.world.row().job_run_id, self.world.store.guard().job_run_id), ("1", "1"))
         self.assertEqual(self.world.night(job="1"), {})
 
     def test_a_stage_stops_once_another_execution_was_admitted(self):
@@ -325,30 +327,13 @@ class Overlap(unittest.TestCase):
                 world.ended = {"1"}
                 self.assertEqual(world.night(job="2", generation=generation), {})
 
-    def test_a_job_run_databricks_forgot_needs_an_operator_statement(self):
-        self.world.ended = None
-        with self.assertRaises(ValueError):
-            self.world.store.record_job_run_ended("1", " ")
-        with self.assertRaises(ValueError):
-            self.world.store.record_job_run_ended("x", "gone")
-        with self.assertRaises(st.StateConflict):  # held by job run 1, not 5
-            self.world.store.record_job_run_ended("5", "gone")
-        self.world.store.record_job_run_ended("1", "older than the retention of job runs")
-        self.assertEqual(self.world.night(label="manual", job="2"), {})
-        self.assertEqual(self.world.row().status, st.RECOVERED_DATA_ONLY)
-
-    def test_a_statement_never_overrules_the_jobs_api(self):
-        self.world.store.record_job_run_ended("1", "mistaken")
-        self.world.ended = set()  # Databricks says it is still active
-        self.assertIsInstance(self.world.night(label="manual", job="2")["open_execution"], Refused)
-
     def test_a_lost_admission_race_writes_no_execution(self):
         self.world.ended = {"1"}
         def rival(text):
             if "orchestration_guard SET generation" in text:
                 self.world.spark.before = None
                 self.world.spark.run("UPDATE metadata_orchestration_guard SET generation=generation+1, "
-                                     "execution_id='rival', job_run_id='3'")
+                                     "execution_id='rival', job_run_id='3', acquired_at=1")
         self.world.spark.before = rival
         with self.assertRaises(st.StateConflict):
             self.world.task("open_execution", label="manual", job="2")
@@ -380,14 +365,11 @@ class EarlierNights(unittest.TestCase):
                 self.assertFalse([c for c in world.called("gold") if c[1] == old.gold_run_id and c[1]])
 
     def test_nothing_is_recovered_without_proof(self):
-        for ended in (set(), None):
-            with self.subTest(ended=ended):
-                world, old, day = self.interrupted("silver")
-                world.ended = ended
-                calls = len(world.calls)
-                self.assertIsInstance(world.night(day=day, job="2")["open_execution"], Refused)
-                self.assertEqual((len(world.calls), world.row(), world.asked[-1]), (calls, old, "1"))
-                self.assertTrue(world.store.guard().free)
+        world, old, day = self.interrupted("silver")
+        calls, guard = len(world.calls), world.store.guard()
+        self.assertIsInstance(world.night(day=day, job="2")["open_execution"], Refused)
+        self.assertEqual((len(world.calls), world.row(), world.asked[-1]), (calls, old, "1"))
+        self.assertEqual(world.store.guard(), guard)  # still owned by the interrupted night
 
     def test_an_unfinished_gold_build_is_never_taken_over(self):
         for held in (True, False):
@@ -395,7 +377,7 @@ class EarlierNights(unittest.TestCase):
                 world, old, day = self.interrupted("gold")
                 world.ended = {"1"}
                 if held:
-                    world.spark.run("UPDATE metadata_gold_writer_guard SET owner='t', run_id=:r", r=old.gold_run_id)
+                    world.hold_gold(old.gold_run_id)
                 calls = len(world.calls)
                 self.assertIsInstance(world.night(day=day, job="2")["open_execution"], Refused)
                 self.assertEqual((len(world.calls), world.row()), (calls, old))
@@ -403,7 +385,7 @@ class EarlierNights(unittest.TestCase):
     def test_a_run_started_with_another_configuration_is_never_continued(self):
         world, old, day = self.interrupted("bronze")
         world.ended = {"1"}
-        world.spark.run("UPDATE metadata_pipeline_executions SET config_sha256='old'")
+        world.spark.run("UPDATE metadata_pipeline_executions SET config_sha256=:c", c="0" * 64)
         calls = len(world.calls)
         self.assertIsInstance(world.night(day=day, job="2")["open_execution"], Refused)
         self.assertEqual(len(world.calls), calls)
@@ -428,7 +410,10 @@ class EarlierNights(unittest.TestCase):
         world, _, day = self.interrupted("silver")
         world.ended, world.script["silver"] = {"1"}, ["OPEN"]
         self.assertIsInstance(world.night(day=day, job="2")["open_execution"], StageUnfinished)
-        self.assertTrue(world.store.guard().free)
+        # No execution row exists yet, but the recovery may still write: ownership stays.
+        self.assertIsNone(world.row(day=day))
+        self.assertEqual(world.store.guard().job_run_id, "2")
+        self.assertIsInstance(world.night(label="manual", day=day, job="3")["open_execution"], Refused)
         self.assertEqual(world.night(day=day, job="2"), {})
 
     def test_an_overtaken_night_cannot_be_repaired(self):
@@ -499,7 +484,10 @@ class CrashAnywhere(unittest.TestCase):
                     self.assertEqual(world.night(day=day, job="2"), {})
                     self.assertTrue(world.store.guard().free)
                     old = world.row()
-                    self.assertIn(None if old is None else old.status, (None, st.COMPLETE, st.RECOVERED_DATA_ONLY))
+                    if old is not None and old.status != st.COMPLETE:
+                        proven = old.bronze_run_id and world.store.checks_passed(old.bronze_run_id, "bronze") and (
+                            not old.silver_run_id or world.store.checks_passed(old.silver_run_id, "silver"))
+                        self.assertEqual(old.status, st.RECOVERED_DATA_ONLY if proven else st.FAILED)
 
 
 class CriticalBronzeFailure(unittest.TestCase):

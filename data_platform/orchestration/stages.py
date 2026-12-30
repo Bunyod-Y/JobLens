@@ -10,9 +10,9 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-from . import state as st
-from .context import (DICTIONARY_VERSION, LOOKBACK_DAYS, PIPELINE, SCOPES, SNAPSHOT_TTL, STAGES, gold_dates,
-                      require_current, stage_run_id)
+from . import state as st, termination as tm
+from .context import (DICTIONARY_VERSION, LOOKBACK_DAYS, PIPELINE, SNAPSHOT_TTL, STAGES,
+                      ScopeNotConfigured, configured_scope, gold_dates, require_current, stage_run_id)
 from .synthetic import adapter as synthetic_adapter
 
 
@@ -83,23 +83,6 @@ def _rehearse(run_id):
                 "record_count": record.record_count, "artifacts": result.artifacts}
 
 
-def job_run_ended(job_run_id):
-    """True only when Databricks reports the job run as ended. Raises when it cannot tell."""
-    from databricks.sdk import WorkspaceClient
-    run = WorkspaceClient().jobs.get_run(run_id=int(job_run_id))
-    if str(run.run_id) != job_run_id:
-        raise RuntimeError("the Jobs API answered for another run")
-
-    def text(value):
-        return getattr(value, "value", value)
-
-    status = getattr(run, "status", None)
-    if status is not None and getattr(status, "state", None) is not None:
-        return text(status.state) == "TERMINATED"
-    legacy = getattr(run, "state", None)
-    return text(getattr(legacy, "life_cycle_state", None)) in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR")
-
-
 @dataclass(frozen=True)
 class Services:
     ingest: Callable = _run_ingestion
@@ -107,7 +90,7 @@ class Services:
     gold: Callable = _build_gold
     gold_ready: Callable = _gold_ready
     rehearse: Callable = _rehearse
-    job_run_ended: Callable = job_run_ended
+    termination: Callable = tm.verify
     adapter: Callable = synthetic_adapter
     clock: Callable = lambda: datetime.now(timezone.utc)
 
@@ -127,14 +110,26 @@ def _silver_config(scope):
 
 
 def _require_ended(store, services, job_run_id, what):
+    """Refuse unless the job run is proven unable to write: ended, with every statement final.
+
+    An operator statement fills only the two gaps the APIs leave. For a run that still
+    exists it must be younger than the end of the run, or a repair may have come later.
+    """
     try:
-        ended = services.job_run_ended(job_run_id)
+        evidence = services.termination(job_run_id)
     except Exception as exc:
-        if f"job_run:{job_run_id}" in store.guard().reviews:
-            return  # an operator stated it; an answer of the Jobs API would have come first
-        raise Refused(f"cannot confirm that job run {job_run_id} ended ({what})") from exc
-    if ended is not True:
-        raise Refused(f"job run {job_run_id} has not ended ({what})")
+        raise Refused(f"no termination evidence for job run {job_run_id} ({what})") from exc
+    if type(evidence) is not tm.Evidence:
+        raise Refused(f"no termination evidence for job run {job_run_id} ({what})")
+    if evidence.proven:
+        return
+    statement = store.termination_statement(job_run_id)
+    if statement is not None and (
+            evidence.job == tm.NOT_FOUND
+            or (evidence.job == tm.TERMINATED and evidence.statements == tm.UNVERIFIED
+                and type(evidence.ended_at_us) is int and statement["at_us"] > evidence.ended_at_us)):
+        return
+    raise Refused(f"job run {job_run_id} is not proven to have ended ({what}): {evidence.detail}")
 
 
 def _stage_of(run):
@@ -143,7 +138,7 @@ def _stage_of(run):
 
 def _finish_earlier_run(store, services, owner, run):
     """Continue an interrupted Bronze or Silver run of an earlier night to its end."""
-    scope = SCOPES[owner.scope_id]
+    scope = configured_scope(owner.scope_id)
     if _stage_of(run) == "bronze":
         services.ingest(services.adapter(scope, date.fromisoformat(owner.logical_date)),
                         _bronze_config(scope), run["run_id"], "RECOVERY")
@@ -151,6 +146,21 @@ def _finish_earlier_run(store, services, owner, run):
         services.silver(_silver_config(scope), run["run_id"], "RECOVERY")
     if store.stage_run(run["run_id"])["status"] in st.UNFINISHED_RUNS:
         raise StageUnfinished(f"run {run['run_id']} of an earlier night is still unfinished")
+
+
+def _close_earlier_night(store, other):
+    """RECOVERED_DATA_ONLY claims verified data. Anything less is an ordinary failed night."""
+    reason = None if other.bronze_run_id else "bronze_not_run"
+    for stage in ("bronze", "silver"):
+        run_id = other.run_id(stage)
+        if reason or run_id is None:
+            continue
+        run = store.stage_run(run_id)
+        if run is None or run["status"] != "SUCCESS":
+            reason = f"{stage}_{'not_run' if run is None else run['status'].lower()}"
+        elif not store.checks_passed(run_id, stage):
+            reason = f"{stage}_checks_not_proven"
+    store.save(other, status=st.FAILED if reason else st.RECOVERED_DATA_ONLY, error_code=reason)
 
 
 def _admitted(store, execution):
@@ -177,39 +187,53 @@ def _check_resumable(store, services, execution, row):
 
 
 def open_execution(store, services, execution):
-    """Admit one execution and settle what earlier nights left unfinished."""
+    """Admit one execution and settle what earlier nights left unfinished.
+
+    The guard is given up again only when this attempt certainly left nothing behind:
+    it took the guard itself, and every earlier run it touched is terminal.
+    """
     row = store.find(execution.execution_id)
     if row is not None and row.status == st.COMPLETE:
         return row  # a replay of a finished night writes nothing
     _check_resumable(store, services, execution, row)
-    guard = store.guard()
+    previous = guard = store.guard()
     # Tasks of one job run are sequential, so only other job runs need proof that they ended.
     before = {guard.job_run_id, row.job_run_id if row else None} - {None, execution.job_run_id}
     if not guard.free and guard.job_run_id in before:
         _require_ended(store, services, guard.job_run_id, "it holds the orchestration guard")
-    if (guard.execution_id, guard.job_run_id) != (execution.execution_id, execution.job_run_id):
+    mine = (guard.execution_id, guard.job_run_id) == (execution.execution_id, execution.job_run_id)
+    if not mine:
         guard = store.acquire(guard, execution.execution_id, execution.job_run_id)
+    touched = []
     try:
         for job_run_id in sorted(before):  # again: a repair may have started since
             _require_ended(store, services, job_run_id, "it worked on this pipeline before")
-        _settle_earlier_nights(store, services, execution, row)
+        _settle_earlier_nights(store, services, execution, row, touched)
     except Refused:
-        store.release(guard)  # nothing of ours is unfinished: do not block the next start
+        if touched:  # every one of them ended, or the exception would not be a refusal
+            store.release(guard)
+        elif not mine and previous.free:
+            store.release(guard)
+        elif not mine:
+            store.hand_back(guard, previous)
+        # else: an earlier attempt of this job run took the guard and may have left something
         raise
     if row is None:
         return store.create(st.ExecutionRow(
             execution_id=execution.execution_id, pipeline_name=PIPELINE,
             scope_id=execution.scope.scope_id, logical_date=execution.logical_date.isoformat(),
             label=execution.label, status=st.OPEN, job_run_id=execution.job_run_id,
-            code_commit=execution.code_commit, config_sha256=execution.scope.digest()))
+            code_commit=execution.code_commit, config_sha256=execution.scope.digest(),
+            admission_sequence=guard.generation))
     return store.save(row, status=st.OPEN, job_run_id=execution.job_run_id,
                       code_commit=execution.code_commit, error_code=None)
 
 
-def _settle_earlier_nights(store, services, execution, row):
+def _settle_earlier_nights(store, services, execution, row, touched):
     scope = execution.scope
     if store.gold_owner() is not None:
         raise Refused("the Gold writer guard is held; follow the Gold ownership runbook")
+    unfinished = [other for other in store.unfinished() if other.execution_id != execution.execution_id]
     own = {row.run_id(stage) for stage in STAGES} if row else set()
     earlier = [run for run in store.open_runs(scope) if run["run_id"] not in own]
     owners = {}
@@ -219,18 +243,24 @@ def _settle_earlier_nights(store, services, execution, row):
             raise Refused(f"unfinished run {run['run_id']} was not started by this pipeline")
         if _stage_of(run) == "gold":
             raise Refused(f"Gold run {run['run_id']} is unfinished and is never taken over")
-        if owner.config_sha256 != SCOPES[owner.scope_id].digest():
-            raise Refused("the scope configuration changed since the unfinished run started")
         owners[run["run_id"]] = owner
-    others = [other for other in store.unfinished(scope.scope_id)
-              if other.execution_id != execution.execution_id]
+    for other in (*unfinished, *owners.values()):
+        try:
+            current = configured_scope(other.scope_id)
+        except ScopeNotConfigured as exc:
+            raise Refused(f"night {other.execution_id} is unfinished, but its {exc}") from exc
+        if other.config_sha256 != current.digest():
+            raise Refused("the scope configuration changed since an unfinished night started")
+    others = [other for other in unfinished if other.scope_id == scope.scope_id]
     for job_run_id in sorted({other.job_run_id for other in (*others, *owners.values())}):
         if job_run_id != execution.job_run_id:
             _require_ended(store, services, job_run_id, "it left an unfinished night")
+    earlier.sort(key=lambda run: (owners[run["run_id"]].admission_sequence, STAGES.index(_stage_of(run))))
     for run in earlier:
+        touched.append(run["run_id"])
         _finish_earlier_run(store, services, owners[run["run_id"]], run)
     for other in others:
-        store.save(other, status=st.RECOVERED_DATA_ONLY)
+        _close_earlier_night(store, other)
     _require_reviewed(store, scope)
 
 
@@ -264,7 +294,7 @@ def _select_run(store, execution, row, stage):
             return row, run_id  # the first call was lost, or continue
         if run["status"] == "SUCCESS" and not (
                 stage == "bronze" and execution.generation > generation
-                and not store.requests_complete(run_id, (row.plan or {}).get("pages"))):
+                and not store.requests_complete(run_id, row.plan, execution.scope)):
             return row, run_id  # replay; only Bronze evidence that Gold cannot use is replaced
         _require_reviewed(store, execution.scope)
         if execution.generation <= generation:
@@ -294,15 +324,19 @@ def ingest_bronze(store, services, execution):
     row = _enter(store, services, execution)
     if row.status == st.COMPLETE:
         return row
-    row, run_id = _select_run(store, execution, row, "bronze")
     adapter = services.adapter(execution.scope, execution.logical_date)
 
-    def plan():
+    def plan(run_id=None):
         found = adapter.plan_pages(execution.scope.country_code, execution.scope.role_alias,
                                    LOOKBACK_DAYS, execution.scope.page_size)
-        return {"run_id": run_id, "pages": found.pages, "total": found.total_available}
+        body = {"run_id": run_id, "pages": found.pages, "total": found.total_available}
+        if not st.valid_plan(body):
+            raise StageFailed("the source reported no usable page plan")
+        return body
 
-    before = plan()
+    plan()  # before a run id is recorded: without a usable plan nothing is started
+    row, run_id = _select_run(store, execution, row, "bronze")
+    before = plan(run_id)
     if row.plan is None or row.plan["run_id"] != run_id:
         row = store.save(row, plan={**before, "stable": None})
     services.ingest(adapter, _bronze_config(execution.scope), run_id, execution.run_mode)
@@ -310,12 +344,12 @@ def ingest_bronze(store, services, execution):
     if store.checkpoint_run(execution.scope.scope_id) != run_id:
         raise StageFailed("the Bronze checkpoint does not name this run")
     # The total is stable when the source reports the same plan before and after the fetch.
-    stable = {**row.plan, "stable": None} == {**plan(), "stable": None} == {**before, "stable": None}
+    stable = {**row.plan, "stable": None} == {**plan(run_id), "stable": None} == {**before, "stable": None}
     row = store.save(row, plan={**row.plan, "stable": stable})
-    if not store.requests_complete(run_id, row.plan["pages"]):
+    if not store.requests_complete(run_id, row.plan, execution.scope):
         # Before Silver: Gold needs a Silver run that started after its Bronze run ended.
-        raise StageFailed(f"bronze run {run_id} kept its data, but a request was interrupted and Gold "
-                          "cannot use its evidence; repair with a higher generation")
+        raise StageFailed(f"bronze run {run_id} kept its data, but its request manifest does not prove "
+                          "the page plan, so Gold cannot use it; repair with a higher generation")
     return row
 
 
@@ -375,15 +409,23 @@ def rehearse_publication(store, services, execution):
 
 
 def _verdict(store, services, row):
-    """Status and reason of an execution, from durable evidence only."""
-    for stage in STAGES:
-        run = None if row.run_id(stage) is None else store.stage_run(row.run_id(stage))
-        if run is None:
-            return st.FAILED, f"{stage}_not_run"
-        if run["status"] in st.UNFINISHED_RUNS:
-            return st.INTERRUPTED, f"{stage}_unfinished"
+    """Status and reason of an execution, from durable evidence only.
+
+    INTERRUPTED means unsettled: a recorded run is not terminal, or its first write was
+    never seen, or Gold still holds its guard. Something may still write then.
+    """
+    recorded = [(stage, store.stage_run(row.run_id(stage))) for stage in STAGES if row.run_id(stage)]
+    for stage, run in recorded:
+        if run is None or run["status"] in st.UNFINISHED_RUNS:
+            return st.INTERRUPTED, f"{stage}_{'unsettled' if run is None else 'unfinished'}"
+    if row.gold_run_id is not None and store.gold_owner() == row.gold_run_id:
+        return st.INTERRUPTED, "gold_ownership_unsettled"
+    for stage, run in recorded:
         if run["status"] != "SUCCESS":
             return st.FAILED, f"{stage}_{run['status'].lower()}"
+    for stage in STAGES:
+        if row.run_id(stage) is None:
+            return st.FAILED, f"{stage}_not_run"
     if services.gold_ready(row.gold_run_id) is not True:
         return st.FAILED, "gold_not_ready"
     if row.publication is None or row.publication.get("run_id") != row.gold_run_id:
@@ -392,7 +434,11 @@ def _verdict(store, services, row):
 
 
 def close_execution(store, services, execution):
-    """Always runs last. Fails unless the night is complete, so that the job run fails too."""
+    """Always runs last. Fails unless the night is complete, so that the job run fails too.
+
+    An interrupted night keeps the guard. Its own job run can continue by a repair. Any
+    other job run needs proof that this one can no longer write.
+    """
     row = store.find(execution.execution_id)
     if (row is not None and row.status in (st.OPEN, st.INTERRUPTED, st.FAILED)
             and row.job_run_id == execution.job_run_id and _admitted(store, execution) is None
@@ -402,13 +448,18 @@ def close_execution(store, services, execution):
         row = open_execution(store, services, execution)
     guard = store.guard()
     held = (guard.execution_id, guard.job_run_id) == (execution.execution_id, execution.job_run_id)
-    if held and row is not None and row.status == st.OPEN and row.job_run_id == execution.job_run_id:
+    judged = held and row is not None and row.status == st.OPEN and row.job_run_id == execution.job_run_id
+    if judged:
         status, reason = _verdict(store, services, row)
         row = store.save(row, status=status, error_code=reason)
-    if held:
+    # Ownership ends only with a settled outcome. Without a row the opening task stopped
+    # between admission and its first record, possibly while finishing an earlier run.
+    if (held and row is not None and row.status in (st.COMPLETE, st.FAILED)
+            and (judged or not store.open_runs(execution.scope))):
         store.release(guard)
     if row is None:
-        raise ExecutionIncomplete("the execution was never admitted")
+        raise ExecutionIncomplete("the execution was not opened" + (
+            "; it keeps the guard because its outcome is unknown" if held else ""))
     if row.status != st.COMPLETE:
         raise ExecutionIncomplete(f"the execution is {row.status} ({row.error_code})")
     return row

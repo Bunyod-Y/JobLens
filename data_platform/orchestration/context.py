@@ -10,6 +10,8 @@ import json
 import re
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from .termination import canonical_job_run_id
+
 PIPELINE = "nightly_snapshot"
 STAGES = ("bronze", "silver", "gold")
 SCHEDULED = "scheduled"
@@ -28,12 +30,15 @@ SNAPSHOT_TTL = timedelta(hours=30)
 
 _NAMESPACE = uuid5(NAMESPACE_URL, "joblens/pipeline-execution/v1")
 _LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-_JOB_RUN = re.compile(r"[1-9][0-9]{0,18}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 class InvalidParameters(ValueError):
     """The job was started with parameters this pipeline does not accept."""
+
+
+class ScopeNotConfigured(InvalidParameters):
+    """The scope is retired or was never configured. Nothing of it may be started or finished."""
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,18 @@ class Scope:
 # source and country as a competing write. "mock" is not used by the test suites.
 SCOPES = {scope.scope_id: scope for scope in (
     Scope("mock", "GB", "data_engineer", "Data Engineer", 20, "nightly", 1),)}
+# Scopes that ran before and were removed from SCOPES. Move a scope here instead of only
+# deleting it: its unfinished nights then stop the pipeline with a clear reason. To settle
+# them, configure the scope again, finish or repair the night, then retire it.
+RETIRED_SCOPES = frozenset()
+
+
+def configured_scope(scope_id):
+    if scope_id in RETIRED_SCOPES:  # wins even if someone configures it again by mistake
+        raise ScopeNotConfigured(f"scope {scope_id} is retired")
+    if scope_id not in SCOPES:
+        raise ScopeNotConfigured("unknown scope: only the synthetic nightly scope is configured")
+    return SCOPES[scope_id]
 
 
 @dataclass(frozen=True)
@@ -90,8 +107,7 @@ def stage_run_id(execution_id, stage, generation):
 
 def parse_execution(*, scope, logical_date, label, generation, job_run_id, code_commit):
     """Validate the text parameters of a job run. Nothing here can enable a safety switch."""
-    if scope not in SCOPES:
-        raise InvalidParameters("unknown scope: only the synthetic nightly scope is configured")
+    configured = configured_scope(scope)
     try:
         day = date.fromisoformat(logical_date)
         if day.isoformat() != logical_date:
@@ -102,11 +118,11 @@ def parse_execution(*, scope, logical_date, label, generation, job_run_id, code_
         raise InvalidParameters("label must be 1-32 characters of a-z, 0-9, _ or -")
     if not isinstance(generation, str) or not re.fullmatch(r"0|[1-9][0-9]?", generation):
         raise InvalidParameters("generation must be a number from 0 to 99")
-    if not isinstance(job_run_id, str) or not _JOB_RUN.fullmatch(job_run_id):
+    if not canonical_job_run_id(job_run_id):
         raise InvalidParameters("job_run_id must be the numeric id of the job run")
     if not isinstance(code_commit, str) or not _COMMIT.fullmatch(code_commit):
         raise InvalidParameters("code_commit must be a full Git commit id")
-    return Execution(SCOPES[scope], day, label, int(generation), job_run_id, code_commit)
+    return Execution(configured, day, label, int(generation), job_run_id, code_commit)
 
 
 def require_current(execution, now):

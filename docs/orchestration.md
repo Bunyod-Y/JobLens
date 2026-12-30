@@ -10,12 +10,14 @@ One Lakeflow job builds one night: Bronze, Silver, Gold, then a rehearsal of the
 | --- | --- |
 | `data_platform/orchestration/context.py` | Parameters, identities, Gold cutoff and period. No Spark |
 | `data_platform/orchestration/state.py` | Execution rows and the admission guard |
+| `data_platform/orchestration/termination.py` | Proof that a job run can no longer write |
 | `data_platform/orchestration/stages.py` | The six tasks |
 | `data_platform/orchestration/synthetic.py` | Deterministic mock postings of a night |
 | `data_platform/orchestration/run_task.py` | Entry point of every task |
-| `data_platform/setup/17_orchestration_test.sql` | Two tables. Proposed, not applied |
+| `data_platform/setup/17_orchestration_test.sql` | Two tables with CHECK constraints. Proposed, not applied |
 | `data_platform/setup/18_orchestration_test_seed.sql` | Synthetic source, budget and eight test permissions. Proposed, not applied |
 | `databricks.yml`, `resources/nightly_snapshot.job.yml` | Bundle with one paused `test` target |
+| `tests/orchestration_runtime/`, `docs/phase_8_runtime_manifest.md` | Probes for real Delta tables. Prepared, not executed |
 
 ## 2. Tasks
 
@@ -27,7 +29,7 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 | Task | Success means | Retries |
 | --- | --- | --- |
 | `open_execution` | This night is admitted and no earlier run is unfinished | 1 |
-| `ingest_bronze` | Run row `SUCCESS`, checkpoint names this run, page plan recorded, one clean request per page | 2 |
+| `ingest_bronze` | Run row `SUCCESS`, checkpoint names this run, page plan recorded, request manifest proves the plan | 2 |
 | `transform_silver` | Run row `SUCCESS` | 2 |
 | `build_gold` | Run row `SUCCESS` and `is_gold_ready` is true | 0 |
 | `rehearse_publication` | The publisher's test channel reached `PUBLISHED` on temporary disk | 1 |
@@ -52,9 +54,10 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 * The logical date is identity only. Bronze always fetches a window that ends now, so a new execution is accepted only for today or yesterday (Tashkent). A missed night is not backfilled.
 * No parameter can change a safety switch.
 * Only `open_execution` starts a night. A repair with another date or label is refused, because it would begin a night in the middle.
+* `scope` must be configured. A scope that is retired (`RETIRED_SCOPES`) or was deleted cannot start, and its unfinished nights stop the pipeline. To settle them, configure the scope again, finish the night, then retire it.
 * One role per country: Gold treats a later Bronze run of another role in the same source and country as a competing write.
 
-**Gold inputs.** The cutoff is the exact start of the Bronze run. The period is the seven complete UTC days before it, which needs a Bronze lookback of 8 days: at 22:00 UTC a 7-day window leaves a gap. The page plan is recorded before the fetch and compared after it. Without it Gold ends `FAILED`.
+**Gold inputs.** The cutoff is the exact start of the Bronze run. The period is the seven complete UTC days before it, which needs a Bronze lookback of 8 days: at 22:00 UTC a 7-day window leaves a gap. The page plan is recorded before the fetch and compared after it. It must have at least one page and a known total. The request manifest must then prove it: exactly one successful attempt for each of the pages 1 to N, of this source and scope, with nonnegative record counts that add up to the total. Otherwise the night stops before Silver, because Gold would end `FAILED`.
 
 ## 4. Execution states
 
@@ -62,22 +65,43 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 | --- | --- | --- |
 | `OPEN` | Admitted, stages may write | Any status below |
 | `COMPLETE` | Every stage proven | Nothing. A replay writes nothing |
-| `FAILED` | Closed, no stage run is unfinished | Repair, unless a later night exists |
-| `INTERRUPTED` | Closed while a stage run was unfinished | Repair, or recovery by a later night |
-| `RECOVERED_DATA_ONLY` | A later night finished its data | Nothing. It gets no Gold build and is never resumed |
+| `FAILED` | Settled without success | Repair, unless a later night exists |
+| `INTERRUPTED` | Unsettled: a recorded run is not terminal, was never seen, or Gold still holds its guard. **The night keeps the admission guard** | Repair by its own job run, or takeover with proof |
+| `RECOVERED_DATA_ONLY` | A later night finished its Bronze and Silver runs, and every required critical check passed | Nothing. It gets no Gold build and is never resumed |
 
-**Admission.** `metadata_orchestration_guard` is one row on a `Serializable` Delta table, taken by a conditional update that is confirmed by reading back. It covers what the job setting `max_concurrent_runs: 1` cannot: a second deployment or a manual run is another job. It does not cover a notebook that calls the services directly. The guard never expires. It moves to another execution only when the Jobs API reports that the owner's job run ended. The question is asked again after the guard was taken, because a repair may have started in between. For a job run that Databricks no longer knows, an operator can record a statement. It is used only when the API cannot answer and never overrules an answer.
+**Admission.** `metadata_orchestration_guard` is one row on a `Serializable` Delta table, taken by a conditional update that is confirmed by reading back. It covers what the job setting `max_concurrent_runs: 1` cannot: a second deployment or a manual run is another job. It does not cover a notebook that calls the services directly. Its generation only grows. The generation at the first admission is stored with the night and orders nights, so a wrong clock on a worker cannot reorder them.
+
+**Ownership** never expires and ends only with a settled outcome:
+
+* `COMPLETE` and `FAILED` release it. `INTERRUPTED` keeps it.
+* If `open_execution` stops without having recorded the night, the guard stays held. A missing row proves nothing: an earlier night's recovery may still be writing.
+* A refusal gives the guard back to where it came from. If earlier runs were finished first, all of them are terminal and the guard is freed. If an earlier attempt of the same job run took the guard, it stays held.
+
+**Takeover** by another job run needs both proofs from `termination.py`, before and again after the guard is taken:
+
+1. The Jobs API reports the run, every task and every repair as terminated.
+2. The Query History API shows a final state for every statement of the run, and statements for every task that started. A cancelled task can leave a statement running on the server.
+
+| Answer | Automatic takeover | With an operator statement |
+| --- | --- | --- |
+| Terminated, all statements final | Yes | Not needed |
+| Terminated, statements cannot be listed | No | Yes, if made after the run ended |
+| Run not found (404) | No | Yes |
+| Active, or a statement is not final | No | No |
+| Timeout, 401, 403, 429, 5xx, unknown state, `INTERNAL_ERROR`, incomplete answer | No | No |
+
+The operator statement carries the same evidence as the Gold runbook: termination record, statement history, operator, approval, and zero outstanding statements. `system.query.history` is not used, because it lists finished statements only and up to an hour late.
 
 **Earlier nights.** Before a new night starts, `open_execution`:
 
-1. stops if the Gold writer guard is held;
-2. stops if an unfinished run has an unknown origin, belongs to Gold, or was started with another scope configuration;
-3. stops unless the job runs that left them are proven ended;
-4. finishes the Bronze and Silver runs with their original run IDs and the postings of their own date;
-5. closes those nights as `RECOVERED_DATA_ONLY`;
+1. stops if the Gold writer guard is held or damaged (wrong resource, incomplete owner);
+2. stops if an unfinished run has an unknown origin or belongs to Gold, or if an unfinished night has a scope that is not configured or was changed;
+3. stops unless the job runs that left them are proven unable to write;
+4. finishes the Bronze and Silver runs with their original run IDs and the postings of their own date, oldest night first;
+5. closes those nights: `RECOVERED_DATA_ONLY` if the runs succeeded and all required checks passed, otherwise `FAILED` with the reason;
 6. stops if a Bronze run with a critical quality failure has not been reviewed. Silver does not look at the Bronze status, so its rows would otherwise be processed.
 
-The review in step 6 is also required before a failed run is replaced within the same night.
+The review in step 6 is also required before a failed run is replaced within the same night. Only a Bronze run of a configured scope can be reviewed.
 
 An incomplete (`PARTIAL`) Bronze run does not stop the next night.
 
@@ -85,7 +109,7 @@ An incomplete (`PARTIAL`) Bronze run does not stop the next night.
 
 `rehearse_publication` runs the real publisher on its test channel in a temporary folder with a 30-hour expiry. The publisher's own default of 24 hours is unchanged. 30 hours covers a night that finishes up to 6 hours later than the one before. A completely missed night still takes listings offline.
 
-The rehearsal proves that this snapshot can be exported, authorized, verified and activated. **It publishes nothing that outlives the task**, so replacing or keeping a previously published snapshot is not exercised here. That is stage 8C: version files in a private `joblens.test` volume, the pointer in Delta, and the Delta registry and guard proposed in [snapshot_publisher.md](snapshot_publisher.md). Earlier Gold snapshots are never changed by a later build.
+The rehearsal proves that this snapshot can be exported, authorized, verified and activated. **It publishes nothing that outlives the task**, so replacing or keeping a previously published snapshot is not exercised here. **The schedule must stay paused until that works.** It is stage 8C: version files in a private `joblens.test` volume, the pointer in Delta, and the Delta registry and guard proposed in [snapshot_publisher.md](snapshot_publisher.md). Earlier Gold snapshots are never changed by a later build.
 
 ## 6. Operator runbook
 
@@ -93,15 +117,18 @@ Start with the message of the first failed task. `metadata_pipeline_executions` 
 
 | Situation | Action |
 | --- | --- |
-| A stage crashed (`INTERRUPTED`) in Bronze or Silver | Repair the job run. The same run continues. Or wait: the next night finishes it |
+| A stage crashed (`INTERRUPTED`) in Bronze or Silver | Repair the job run. The same run continues and needs no proof. The next night can finish it only with proof that this job run cannot write any more |
 | A stage ended `FAILED`, `PARTIAL` or `BLOCKED` | Fix the cause, then repair with `generation` raised by one. Successful stages are kept |
-| "A request was interrupted" | Bronze crashed during a page request. Its data is kept, but Gold accepts only one clean request per page. Repair with a higher `generation` |
+| "Does not prove the page plan" | Usually Bronze crashed during a page request. Its data is kept, but Gold accepts only one clean request per page. Repair with a higher `generation` |
+| "No usable page plan" | The source reported no pages or no total. Nothing was started. Fix the source, then repair |
 | Gold failed and needs new Bronze data | Start the job with a new `label` |
 | Gold "succeeded but is not ready", "has lost readiness evidence" or "is not ready" | Repair once, in case a read failed. If it persists, a permission or a table changed since the build: start the job with a new `label` |
 | Only `close_execution` failed, everything else is complete | Repair. The closing task checks again and completes the night |
 | "The Gold writer guard is held" | Follow *Interrupted ownership* in [gold_architecture.md](gold_architecture.md), then repair the same job run. Never reset the guard |
 | "Gold run ... is unfinished" and the guard is free | Repair the job run that started it |
-| "Cannot confirm that job run ... ended" | Look at that job run in the workspace. If it exists, repair it or wait for its end. If Databricks no longer has it, record that it ended as below |
+| "Job run ... is not proven to have ended" | The message has the reason. If the job run still exists, repairing it is always the simplest way. If it is active or a statement runs, wait or cancel it. If the API failed, start again later. If the run is gone or its statements cannot be listed, collect the evidence yourself and record it as below |
+| "Its scope is retired" or "unknown scope" | Configure the scope again, finish the night, then retire it |
+| "Keeps the guard because its outcome is unknown" | `open_execution` stopped before it recorded the night. Repair the same job run |
 | "Was never opened" | The repair changed the date or label. Repair with the original values, or start a new job run |
 | "Awaits review" | Inspect the Bronze run, then record the review as below |
 | "Was not started by this pipeline" | Find the owner. Only its owner finishes or cancels it |
@@ -116,12 +143,31 @@ from data_platform.orchestration.run_task import session
 from data_platform.orchestration.state import Store
 store = Store(session())
 store.record_review("<bronze run id>", "<what was checked and why it is safe>")
-store.record_job_run_ended("<job run id>", "<why this job run certainly ended>")
+store.record_termination(
+    "<job run id>", termination_record="<where the end of the run is recorded>",
+    statement_history="<where all its statements are shown as final>",
+    operator="<role>", approval="<Driver approval>", terminated=True, outstanding_statements=0)
 ```
 
 ## 7. Deployment
 
-A bundle with synced source files was chosen over a wheel, because the publisher finds its contract schema by repository path. There is one target, `test`, and deliberately no production target. `mode: development` is not used: it allows concurrent runs by default.
+There is one deployment mechanism, a Databricks bundle with synced source files, and one target, `test`. There is deliberately no production target. `mode: development` is not used: it allows concurrent runs by default.
+
+**Bundle or Jobs API JSON.** Both end in the same Jobs API, and the job itself would be identical. The Phase 8 briefs refer to an approved Jobs API JSON approach. This repository contains no record of that decision, so it is stated here for the Driver to confirm or overrule.
+
+| | Bundle (used) | Jobs API JSON |
+| --- | --- | --- |
+| Source files | Synced with the job in one step | A separate upload that can get out of step |
+| Job identity | Deployment state: a second deploy updates the job | Someone has to keep the job id. A second create makes a second job |
+| Workspace path, commit, alert addresses | Filled in at deployment, never committed | Literal values, in a public repository |
+| Check before deployment | Schema and `bundle validate` | None until the API answers |
+| Cost | One tool, already installed | None |
+
+A second job is the overlap that `max_concurrent_runs` cannot prevent, so the job identity matters most. No JSON definition is kept next to the bundle: two descriptions of one job would drift apart. If the Driver prefers JSON, it replaces the bundle.
+
+A wheel was rejected, because the publisher finds its contract schema by repository path.
+
+**Queueing** is on with `max_concurrent_runs: 1`. A start during a run waits up to 48 hours instead of being lost. If it waited until its date is older than yesterday, `open_execution` refuses it.
 
 The repository is public. The workspace comes from the CLI profile. Alert addresses belong in `.databricks/bundle/test/variable-overrides.json`, which is ignored by Git:
 
@@ -133,11 +179,12 @@ Deploying is part of stage 8B and needs Driver approval, as does applying script
 
 ## 8. To be proven in stage 8B
 
+First the probes of [phase_8_runtime_manifest.md](phase_8_runtime_manifest.md), then:
+
 * A complete night, a replay, and a second night with new, changed and unchanged postings on real Delta tables.
 * Crash recovery in Bronze and Silver without duplicates, and the Gold runbook.
-* The admission guard with two real sessions, including how a conflicting update fails.
-* Whether a task on Free Edition can query the Jobs API. Without it, recovery of an earlier night always stops for an operator.
-* Whether job parameters keep their values in a repair.
+* **Termination evidence.** Whether a task on Free Edition can use the Jobs and Query History APIs, whether the installed SDK returns the source of a statement, and how late the history is. Without it every takeover needs an operator statement.
+* Whether job parameters keep their values in a repair and in the queue.
 * Run time and daily quota. If the quota is used up, compute stops for the rest of the day.
 * No unfinished runs in the scope of the shared test tables, and that they have the columns of migrations 11 and 12.
 
@@ -146,6 +193,7 @@ Deploying is part of stage 8B and needs Driver approval, as does applying script
 * **Request budgets are never reset.** Usage only accumulates. The synthetic budget is large. A real source needs real budget windows first.
 * **A new dictionary version stops Gold** until every current Silver row is rebuilt, because Silver reclassifies only changed postings. The version is pinned to 1.
 * **Recovery of Bronze re-reads the source.** That is exact for synthetic postings. A real source needs durable response staging, and must record its page plan itself, because the orchestrator asks the adapter for it.
+* **A retry within the same job run cannot prove that its own earlier attempt left no statement running**, because the job run is still active then. Tasks do not retry after a timeout, and the services converge when a run is repeated, but a late statement of a killed attempt remains possible. Check the query history before repairing after a timeout or a cancellation.
 * Gold always records its run mode as `MANUAL`. The execution row has the label.
 * Gold readiness requires publication to be switched off. This still blocks production.
 
@@ -155,4 +203,4 @@ Deploying is part of stage 8B and needs Driver approval, as does applying script
 python -B -W ignore::ResourceWarning -m unittest discover -s tests/orchestration
 ```
 
-The store's real SQL runs against SQLite, and services are scripted. That covers conditions, states and recovery, including a crash before and after every durable write, but not Delta conflicts. Contract tests check the real service signatures, the synthetic source through the real adapter, the setup scripts, and one rehearsal with the real publisher. `test_bundle.py` checks the job definition, and against the schema of the installed Databricks CLI when there is one. It never contacts a workspace.
+The store's real SQL runs against SQLite tables that are built from setup script 17 and enforce its constraints. Services are scripted. That covers conditions, states and recovery, including a crash before and after every durable write, but not Delta conflicts. Contract tests check the real service signatures, the synthetic source through the real adapter, the setup scripts, and one rehearsal with the real publisher. `test_bundle.py` checks the job definition, and against the schema of the installed Databricks CLI when there is one. It never contacts a workspace.

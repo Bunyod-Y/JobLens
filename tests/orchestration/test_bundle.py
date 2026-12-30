@@ -47,8 +47,8 @@ class Definition(unittest.TestCase):
                                                 "timezone_id": "Asia/Tashkent", "pause_status": "PAUSED"})
         self.assertFalse({"trigger", "triggers", "continuous"} & set(self.job))
 
-    def test_runs_never_overlap_or_queue(self):
-        self.assertEqual((self.job["max_concurrent_runs"], self.job["queue"]), (1, {"enabled": False}))
+    def test_runs_never_overlap_and_wait_in_the_queue(self):
+        self.assertEqual((self.job["max_concurrent_runs"], self.job["queue"]), (1, {"enabled": True}))
 
     def test_retries_are_explicit(self):
         self.assertEqual({name: task["max_retries"] for name, task in self.tasks.items()}, {

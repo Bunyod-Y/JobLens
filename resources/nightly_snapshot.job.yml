@@ -9,15 +9,18 @@ resources:
         project: joblens
         environment: test
 
+      # Keep PAUSED until durable test publication (stage 8C) is accepted.
       schedule:
         quartz_cron_expression: "0 0 3 * * ?"
         timezone_id: Asia/Tashkent
         pause_status: PAUSED
 
-      # An overlapping start is skipped, not queued. The admission guard covers other jobs.
+      # One run at a time. A start during a run waits up to 48 hours instead of being lost.
+      # A run that waited too long names an old date and is refused by open_execution.
+      # The admission guard covers what this setting cannot: runs of another job.
       max_concurrent_runs: 1
       queue:
-        enabled: false
+        enabled: true
       timeout_seconds: 18000
       performance_target: STANDARD
 

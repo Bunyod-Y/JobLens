@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from data_platform.gold.context import BuildSpec, snapshot_id
 from data_platform.gold.datasets import coverage_decision
 from data_platform.orchestration import context as ctx
+from data_platform.publishing.publisher import DEFAULT_TTL
 from tests.orchestration.support import COMMIT, SCOPE, micros
 
 GOOD = dict(scope=SCOPE, logical_date="2026-12-31", label="scheduled", generation="0",
@@ -105,6 +106,7 @@ class GoldDates(unittest.TestCase):
 
     def test_expiry_outlives_the_daily_cadence(self):
         self.assertEqual(ctx.SNAPSHOT_TTL, timedelta(hours=30))
+        self.assertEqual(DEFAULT_TTL, timedelta(hours=24))  # the publisher keeps its own default
 
     def test_only_epoch_microseconds_are_accepted(self):
         for value in (None, 1.5, "1", datetime(2026, 1, 1)):
