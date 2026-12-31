@@ -16,7 +16,6 @@ import re
 import runpy
 import sys
 
-import data_platform
 from data_platform.gold import inputs
 from data_platform.gold.context import snapshot_id
 from data_platform.gold.inputs import require
@@ -27,6 +26,7 @@ from data_platform.publishing.delta_adapters import open_delta_control
 from data_platform.publishing.errors import ObjectExists, ObjectNotFound, PublisherBusy
 from data_platform.publishing.publisher import SnapshotPublisher
 from tests.publishing_runtime import probes
+from tests.runtime_campaign import driver, origins
 from tests.runtime_campaign.driver import (
     PHASE_8_NIGHT_SECONDS, STEPS, StepBlocked, StepPaused, read_summary, remember)
 
@@ -112,6 +112,19 @@ class Steps:
         return context.parse_execution(scope=SCOPE, logical_date=night["logical_date"], label=night["label"],
                                        generation="0", job_run_id=str(night["job_run"]), code_commit=self.commit)
 
+    def _approved_checkout(self):
+        """The files are the campaign commit, and every loaded project module comes from them.
+        Returns how many modules that are."""
+        root = Path(self.config.repo_root)
+        try:
+            commit = driver._check_git_clean(root)
+        except driver.CampaignRefused as exc:
+            raise origins.CheckoutMismatch(str(exc)) from exc
+        if commit != self.commit:
+            raise origins.CheckoutMismatch("the checkout is not at the campaign commit")
+        with origins.only(root):
+            return len(origins.loaded(root)[0])
+
     def _once(self, name, make):
         return remember(self.config, self.commit, name, make)
 
@@ -177,8 +190,7 @@ class Steps:
 
     def preflight(self):
         probes.ready(self.spark)
-        require(Path(data_platform.__file__).resolve().is_relative_to(Path(self.config.repo_root).resolve()),
-                "Python imports another copy of the code")
+        self._approved_checkout()
         job = self.platform.job()
         require(sorted(job["tasks"]) == sorted(TASKS), "The deployed job has other tasks")  # sorted by the API
         require(job["commits"] == [self.commit], "The deployed job runs another commit")
@@ -415,24 +427,26 @@ class Steps:
     # ----- deferred scripts, monitoring, comparison -----------------------------------------
 
     def integration_scripts(self):
-        """Each script runs in this process against the campaign commit. Its own path entry names
-        an older checkout, which must not exist or must not win."""
+        """Each script runs in this process against the campaign commit. Imports of project code
+        from anywhere else are refused before that code runs, see origins.py."""
         root, results = Path(self.config.repo_root).resolve(), {}
+        self._approved_checkout()
         self.spark  # the active session of the scripts
         for name in SCRIPTS:
+            if not (root / name).resolve().is_relative_to(root):
+                raise origins.CheckoutMismatch(f"{name} is not a file of the campaign checkout")
             output, path = io.StringIO(), list(sys.path)
             try:
-                with redirect_stdout(output):
+                with redirect_stdout(output), origins.only(root):
                     runpy.run_path(str(root / name), run_name="campaign")
             finally:
                 sys.path[:] = path
-            require(Path(data_platform.__file__).resolve().is_relative_to(root), "A script imported other code")
             found = re.findall(r"SUMMARY: (\d+)/(\d+) PASS", output.getvalue())
             require(len(found) == 1, f"{name} did not finish")
             results[Path(name).stem] = f"{found[0][0]}/{found[0][1]}"
             if found[0][0] != found[0][1] or int(found[0][1]) < SCRIPTS[name]:
                 raise StepBlocked("INTEGRATION_SCRIPT_FAILED", summary=results)
-        return results
+        return {**results, "modules_from_the_checkout": self._approved_checkout()}
 
     def test_alert(self):
         job, night = self.platform.job(), self._before("failed_night")

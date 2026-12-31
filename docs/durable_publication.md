@@ -2,7 +2,10 @@
 
 **Status: local implementation. Setup script 19 is not applied and nothing here has run on Databricks.** Test-only: synthetic source, private `joblens.test` tables, no public output. The nightly job definition in this repository publishes through these adapters, see section 5 of [orchestration.md](orchestration.md).
 
-`data_platform/publishing/delta_adapters.py` implements the three stores of the snapshot publisher on Delta tables. The protocol and the contract in [snapshot_publisher.md](snapshot_publisher.md) are unchanged. Package D changed one line of behaviour in the publisher: when the process is interrupted from outside (cancellation, `KeyboardInterrupt`) on storage without settled writes, it keeps its guard, because the interrupted statement may still land.
+`data_platform/publishing/delta_adapters.py` implements the three stores of the snapshot publisher on Delta tables. The protocol in [snapshot_publisher.md](snapshot_publisher.md) is unchanged. Two rules about its guard were added in package D and its corrections:
+
+* When the process is interrupted from outside (cancellation, `KeyboardInterrupt`) on storage without settled writes, the publisher keeps its guard.
+* Before every release the publisher asks all three adapters for `unresolved_writes()`. While one is left, the guard stays owned and the operation ends with `UnsettledWrite`, for every operation and every caller.
 
 | Port | Table | Atomic step |
 | --- | --- | --- |
@@ -21,10 +24,22 @@ The row `data/current.json` is the live pointer. Replacing it is the only step t
 | A named write conflict | The statement has no effect | The condition is read again. The write is repeated, at most three times, only while the condition still holds |
 | Anything else | Unknown: the statement may have landed or may still land | `StorageError`, never repeated |
 
-* The storage declares `settled_writes=False`. After an unknown pointer or file write the publisher looks for itself, and keeps its guard if it cannot tell. An operator then follows section 7 of [snapshot_publisher.md](snapshot_publisher.md).
+* The storage declares `settled_writes=False`. After an unknown write of the storage, the registry or the guard it looks for itself, and keeps its guard if the write may still land. An operator then follows section 7 of [snapshot_publisher.md](snapshot_publisher.md).
 * A registry write that lands late can only take effect if its revision is still current, so it never overwrites a newer decision.
-* The guard resolves a lost answer by reading. If an acquisition lands after its failure was reported, the guard stays owned until an operator releases it.
-* Every adapter counts its writes without a known outcome in `open_writes`. The nightly job reads that count after a failed publication, see section 5 of [orchestration.md](orchestration.md).
+* The guard resolves a lost answer by reading. If an acquisition lands after its failure was reported, the guard stays owned until an operator releases it. That failure is `UnsettledWrite` too, although nobody owns the guard at that moment.
+* Every statement is conditional, so a lost one can still land only while its condition holds. The adapter checks exactly that, once per question and without sending the statement again:
+
+| Lost statement | It is settled when |
+| --- | --- |
+| New file or first pointer | Its own version was seen. Another object under the key proves nothing, because it can be deleted again |
+| Replaced or deleted pointer or file | The stored version is no longer the expected one. Versions never recur |
+| New registry record | A record with this ID exists. Records are never deleted |
+| Changed registry record | The revision has moved on |
+| Guard taken or released | The generation or the owner has changed |
+
+* A table that cannot be read settles nothing.
+* A revocation or enforcement that goes on after a failed reconciliation can reach the same file again. A delete without a known outcome is then not sent a second time. The takedown stays pending until an operator has released the guard.
+* Every adapter also counts in `open_writes` how many of its writes ever raised without a known outcome. The nightly job reads that count after a failed publication and is stricter than the publisher: it calls the night unsettled even when the write was seen to have landed. See section 5 of [orchestration.md](orchestration.md).
 * Error messages name the table and the Delta condition only. The driver's own message, and PySpark's log entry for a failed statement, can quote parameters and are suppressed. PySpark's two query-context loggers belong to the whole process: they stay silent while any thread runs a statement of these adapters, and get their original state back when the last one ends.
 
 ## Conflict classification

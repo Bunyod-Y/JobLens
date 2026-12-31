@@ -104,7 +104,7 @@ def _unlogged():
 
 class _DeltaTable:
     unreadable = StorageError  # raised when a read fails
-    open_writes = 0  # writes of this adapter whose outcome is not known; they may still land
+    open_writes = 0  # how many writes of this adapter ever raised without a known outcome
 
     def __init__(self, spark, key, clock=None):
         from data_platform.config import settings
@@ -155,6 +155,33 @@ class _DeltaTable:
             raise
         return True
 
+    # Every statement here is conditional, so a lost one can take effect only while its
+    # condition holds. That is what makes "still open" a question the table can answer.
+
+    def _open(self):
+        """Lost statements by id: a call that says whether each can still take effect."""
+        return self.__dict__.setdefault("_lost", {})
+
+    @contextmanager
+    def _watched(self, name, possible):
+        """Remember the statement of this block if its outcome is unknown."""
+        before = self.open_writes
+        try:
+            yield
+        finally:
+            if self.open_writes > before:
+                self._open()[name] = possible
+
+    def unresolved_writes(self):
+        for name, possible in list(self._open().items()):
+            try:
+                if possible():
+                    continue
+            except Exception:
+                continue  # not readable now, so not settled
+            self._open().pop(name, None)
+        return tuple(self._open())
+
     def _contended(self, ended):
         """Called when a statement changed nothing although its condition still holds."""
         if ended:
@@ -189,6 +216,8 @@ class DeltaSnapshotStorage(_DeltaTable, SnapshotStorage):
         rows = self._query(f"SELECT {columns} FROM {self._name} WHERE object_key = :key LIMIT 2", key=key)
         if len(rows) > 1:
             raise StorageError(f"several stored objects share the key {key}")
+        if rows:
+            self._open().pop(rows[0]["version"], None)  # seen: that write landed, whatever follows
         return rows[0] if rows else None
 
     def _version(self, key):
@@ -202,18 +231,21 @@ class DeltaSnapshotStorage(_DeltaTable, SnapshotStorage):
     def _insert(self, key, data, cache_control):
         """The new version, or None when the key is taken."""
         token = uuid4().hex
-        for _ in range(ATTEMPTS):
-            ended = self._write(
-                f"INSERT INTO {self._name} (object_key, content, byte_count, content_sha256, "
-                f"cache_control, version, created_at, updated_at) "
-                f"SELECT :key, unbase64(:content), :bytes, :sha, :cache, :token, "
-                f"timestamp_micros(:now), timestamp_micros(:now) "
-                f"WHERE NOT EXISTS (SELECT 1 FROM {self._name} WHERE object_key = :key)",
-                key=key, token=token, **self._content(data, cache_control))
-            version = self._version(key)
-            if version is not None:
-                return token if version == token else None
-            self._contended(ended)
+        # Only seeing the own version settles a lost insert: another object under the key can
+        # be deleted again, and then the insert could still land.
+        with self._watched(token, lambda: self._version(key) != token):
+            for _ in range(ATTEMPTS):
+                ended = self._write(
+                    f"INSERT INTO {self._name} (object_key, content, byte_count, content_sha256, "
+                    f"cache_control, version, created_at, updated_at) "
+                    f"SELECT :key, unbase64(:content), :bytes, :sha, :cache, :token, "
+                    f"timestamp_micros(:now), timestamp_micros(:now) "
+                    f"WHERE NOT EXISTS (SELECT 1 FROM {self._name} WHERE object_key = :key)",
+                    key=key, token=token, **self._content(data, cache_control))
+                version = self._version(key)
+                if version is not None:
+                    return token if version == token else None
+                self._contended(ended)
         raise StorageError(f"writes of {key} keep conflicting")
 
     def create(self, key, data, *, cache_control):
@@ -242,37 +274,39 @@ class DeltaSnapshotStorage(_DeltaTable, SnapshotStorage):
                 raise mismatch
             return version
         token = uuid4().hex
-        for _ in range(ATTEMPTS):
-            ended = self._write(
-                f"UPDATE {self._name} SET content = unbase64(:content), byte_count = :bytes, "
-                f"content_sha256 = :sha, cache_control = :cache, version = :token, "
-                f"updated_at = timestamp_micros(:now) "
-                f"WHERE object_key = :key AND version = :expected",
-                key=key, token=token, expected=expected_version, **self._content(data, cache_control))
-            version = self._version(key)
-            if version == token:
-                return token
-            if version != expected_version:
-                raise mismatch
-            self._contended(ended)
+        with self._watched(token, lambda: self._version(key) == expected_version):  # versions never recur
+            for _ in range(ATTEMPTS):
+                ended = self._write(
+                    f"UPDATE {self._name} SET content = unbase64(:content), byte_count = :bytes, "
+                    f"content_sha256 = :sha, cache_control = :cache, version = :token, "
+                    f"updated_at = timestamp_micros(:now) "
+                    f"WHERE object_key = :key AND version = :expected",
+                    key=key, token=token, expected=expected_version, **self._content(data, cache_control))
+                version = self._version(key)
+                if version == token:
+                    return token
+                if version != expected_version:
+                    raise mismatch
+                self._contended(ended)
         raise StorageError(f"writes of {key} keep conflicting")
 
     def delete(self, key, *, expected_version):
         self._checked(key)
         mismatch = PreconditionFailed(f"stored version of {key} does not match")
-        for _ in range(ATTEMPTS):
-            version = self._version(key)
-            if version is None:
-                raise ObjectNotFound(f"object not found: {key}")
-            if version != expected_version:
-                raise mismatch
-            if self._write(f"DELETE FROM {self._name} WHERE object_key = :key AND version = :expected",
-                           key=key, expected=expected_version):
+        with self._watched(uuid4().hex, lambda: self._version(key) == expected_version):
+            for _ in range(ATTEMPTS):
                 version = self._version(key)
                 if version is None:
-                    return
-                self._contended(version == expected_version)
-                raise mismatch  # replaced before the statement ran: an object is still there
+                    raise ObjectNotFound(f"object not found: {key}")
+                if version != expected_version:
+                    raise mismatch
+                if self._write(f"DELETE FROM {self._name} WHERE object_key = :key AND version = :expected",
+                               key=key, expected=expected_version):
+                    version = self._version(key)
+                    if version is None:
+                        return
+                    self._contended(version == expected_version)
+                    raise mismatch  # replaced before the statement ran: an object is still there
         raise StorageError(f"writes of {key} keep conflicting")
 
 
@@ -340,19 +374,20 @@ class DeltaPublicationRegistry(_DeltaTable, PublicationRegistry):
         self._checked(record.snapshot_id)
         stored, token = replace(record, revision=1), uuid4().hex
         values = self._columns(stored)
-        for _ in range(ATTEMPTS):
-            ended = self._write(
-                f"INSERT INTO {self._name} (snapshot_id, run_id, channel, status, revision, published_at, "
-                f"expires_at, updated_at, record_json, write_token) "
-                f"SELECT :id, :run, :channel, :status, :revision, timestamp_micros(:published), "
-                f"timestamp_micros(:expires), timestamp_micros(:updated), :body, :token "
-                f"WHERE NOT EXISTS (SELECT 1 FROM {self._name} WHERE snapshot_id = :id)", token=token, **values)
-            row = self._row(record.snapshot_id)
-            if row is not None:
-                if row["write_token"] == token:
-                    return stored
-                raise RegistryConflict("publication record already exists")
-            self._contended(ended)
+        with self._watched(token, lambda: self._row(record.snapshot_id) is None):  # records are never deleted
+            for _ in range(ATTEMPTS):
+                ended = self._write(
+                    f"INSERT INTO {self._name} (snapshot_id, run_id, channel, status, revision, published_at, "
+                    f"expires_at, updated_at, record_json, write_token) "
+                    f"SELECT :id, :run, :channel, :status, :revision, timestamp_micros(:published), "
+                    f"timestamp_micros(:expires), timestamp_micros(:updated), :body, :token "
+                    f"WHERE NOT EXISTS (SELECT 1 FROM {self._name} WHERE snapshot_id = :id)", token=token, **values)
+                row = self._row(record.snapshot_id)
+                if row is not None:
+                    if row["write_token"] == token:
+                        return stored
+                    raise RegistryConflict("publication record already exists")
+                self._contended(ended)
         raise StorageError("writes of a publication record keep conflicting")
 
     def update(self, record, *, expected_revision):
@@ -364,18 +399,23 @@ class DeltaPublicationRegistry(_DeltaTable, PublicationRegistry):
         check_update(stored, record)
         updated, token = replace(record, revision=stored.revision + 1), uuid4().hex
         values = self._columns(updated)
-        for _ in range(ATTEMPTS):
-            ended = self._write(
-                f"UPDATE {self._name} SET status = :status, revision = :revision, "
-                f"updated_at = timestamp_micros(:updated), record_json = :body, write_token = :token "
-                f"WHERE snapshot_id = :id AND revision = :expected", token=token, expected=expected_revision,
-                **{name: values[name] for name in ("id", "status", "revision", "updated", "body")})
+
+        def possible():  # revisions only grow
             row = self._row(record.snapshot_id)
-            if row is not None and row["write_token"] == token:
-                return updated
-            if row is None or row["revision"] != expected_revision:
-                raise changed
-            self._contended(ended)
+            return row is None or row["revision"] == expected_revision
+        with self._watched(token, possible):
+            for _ in range(ATTEMPTS):
+                ended = self._write(
+                    f"UPDATE {self._name} SET status = :status, revision = :revision, "
+                    f"updated_at = timestamp_micros(:updated), record_json = :body, write_token = :token "
+                    f"WHERE snapshot_id = :id AND revision = :expected", token=token, expected=expected_revision,
+                    **{name: values[name] for name in ("id", "status", "revision", "updated", "body")})
+                row = self._row(record.snapshot_id)
+                if row is not None and row["write_token"] == token:
+                    return updated
+                if row is None or row["revision"] != expected_revision:
+                    raise changed
+                self._contended(ended)
         raise StorageError("writes of a publication record keep conflicting")
 
     def list(self):
@@ -424,12 +464,13 @@ class DeltaPublisherGuard(_DeltaTable, PublisherGuard):
         state = self._read()
         if state["owner"] is None:
             claim = GuardClaim(RESOURCE, state["generation"] + 1, uuid4().hex, holder, self._now_us())
-            state, failure = self._settled(
-                f"UPDATE {self._name} SET generation = generation + 1, owner = :token, holder = :holder, "
-                f"acquired_at = timestamp_micros(:now) "
-                f"WHERE resource = :resource AND owner IS NULL AND generation = :generation",
-                token=claim.token, holder=holder, now=claim.acquired_at_us, resource=RESOURCE,
-                generation=state["generation"])
+            with self._watched(claim.token, lambda: self._read()["generation"] < claim.generation):
+                state, failure = self._settled(
+                    f"UPDATE {self._name} SET generation = generation + 1, owner = :token, holder = :holder, "
+                    f"acquired_at = timestamp_micros(:now) "
+                    f"WHERE resource = :resource AND owner IS NULL AND generation = :generation",
+                    token=claim.token, holder=holder, now=claim.acquired_at_us, resource=RESOURCE,
+                    generation=state["generation"])
             if self._owned_by(state, claim.generation, claim.token, holder):
                 return claim
             if failure is not None and state["generation"] < claim.generation:
@@ -447,15 +488,16 @@ class DeltaPublisherGuard(_DeltaTable, PublisherGuard):
         owned = (generation, token, holder)
         if not self._owned_by(self._read(), *owned):
             raise OwnershipLost("stale or missing publisher ownership")
-        for _ in range(ATTEMPTS):
-            state, failure = self._settled(
-                f"UPDATE {self._name} SET owner = NULL, holder = NULL, acquired_at = NULL "
-                f"WHERE resource = :resource AND generation = :generation AND owner = :token AND holder = :holder",
-                resource=RESOURCE, generation=generation, token=token, holder=holder)
-            if not self._owned_by(state, *owned):
-                return
-            if failure is not None:
-                raise failure
+        with self._watched(uuid4().hex, lambda: self._owned_by(self._read(), *owned)):
+            for _ in range(ATTEMPTS):
+                state, failure = self._settled(
+                    f"UPDATE {self._name} SET owner = NULL, holder = NULL, acquired_at = NULL "
+                    f"WHERE resource = :resource AND generation = :generation AND owner = :token AND holder = :holder",
+                    resource=RESOURCE, generation=generation, token=token, holder=holder)
+                if not self._owned_by(state, *owned):
+                    return
+                if failure is not None:
+                    raise failure
         raise StorageError("the release of the publisher guard was not confirmed")
 
     def release(self, claim):

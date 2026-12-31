@@ -131,10 +131,9 @@ class DatabricksPlatform:
         settings = self._client.jobs.get(job_id=self._id()).settings
         commits = {parameter.split("=", 1)[1] for task in settings.tasks
                    for parameter in task.spark_python_task.parameters if parameter.startswith("--code-commit=")}
-        notify = settings.email_notifications
         return {"tasks": [task.task_key for task in settings.tasks], "commits": sorted(commits),
                 "paused": text(settings.schedule.pause_status) == "PAUSED",
-                "alerts": len(notify.on_failure or ()) if notify else 0,
+                "alerts": ops_status.alert_count(settings),
                 "active_runs": len(list(self._client.jobs.list_runs(job_id=self._id(), active_only=True)))}
 
     def start_night(self, night, key):

@@ -23,9 +23,10 @@ import sys
 import time
 import traceback
 from datetime import datetime
+from pathlib import Path
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, "/Workspace/Users/bunyodyokubov3102@gmail.com/JobLens")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # this checkout first
 
 from pyspark.sql import SparkSession
 
@@ -33,6 +34,9 @@ from data_platform.shared import metadata_reader as md
 from data_platform.silver import scd_type2, silver_service as ssvc
 from data_platform.silver import silver_writer
 import tests.silver.fixtures as fx
+from tests.runtime_campaign.origins import require_checkout
+
+require_checkout(Path(__file__).resolve().parents[2])  # also when older modules were already loaded
 
 
 spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()

@@ -27,7 +27,7 @@ Files. It cannot start a warehouse, submit work, repair a run or edit a guard.
   over 6 hours, or unsuccessful last completed result is critical. A newer
   queued run can coexist with an older active run. The last result describes
   the last completed run, which can differ from the latest health report.
-* A missing failure alert address or report older than 26 hours warns. The
+* A missing or blank failure alert address or report older than 26 hours warns. The
   operator escalates to the Driver. Deployment owners configure notification
   addresses only in private overrides as described in [deployment](orchestration.md#7-deployment).
   Never commit addresses.

@@ -20,9 +20,10 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from pathlib import Path
 
 sys.dont_write_bytecode = True  # /Workspace is read-only for __pycache__
-sys.path.insert(0, "/Workspace/Users/bunyodyokubov3102@gmail.com/JobLens")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # this checkout first
 
 from pyspark.sql import SparkSession
 
@@ -38,6 +39,9 @@ from data_platform.shared import metadata_reader as md
 from data_platform.shared.permissions import (evaluate_source_permission,
                                               is_ingestion_allowed)
 import tests.bronze.fixtures as fixtures
+from tests.runtime_campaign.origins import require_checkout
+
+require_checkout(Path(__file__).resolve().parents[2])  # also when older modules were already loaded
 
 
 spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()

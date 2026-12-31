@@ -16,6 +16,8 @@ The order was changed in Phase 9 package D to save compute. All 14 original step
   * `20_operational_health_test.sql`: `147ed9eb051ad0f55565aef162389ac5371288d9bfb3c2aacf78899ef00444d3`
 * **Never overwrite a receipt.** A failed or blocked step writes its receipt and halts the campaign immediately.
 * **A receipt whose content is refused** is written without its content, as `FAIL` with `RECEIPT_REFUSED`, so that a step that ran is never repeated by accident.
+* **Only code of the campaign checkout.** Preflight and the integration scripts check that the files are the campaign commit and that every loaded module of `data_platform`, `tests` and `tools` comes from this checkout. While a script runs, an import from anywhere else is refused before its code runs (`CHECKOUT_MISMATCH`). A script that is started directly also refuses modules that were loaded before it from elsewhere. Older checkouts elsewhere are left alone.
+* **The alert address must not be blank.** Preflight and `tools/ops_status.py` use the same check, and a list with one blank entry is refused. Only the number of addresses is read into the campaign, never an address.
 * **No secrets in receipts.** Receipts exclude evidence references, tokens, email addresses, URLs, raw driver errors, and posting content.
 * **Do not edit `delta_adapters.CONFLICTS` during a campaign.** Any unlisted Delta conflict condition is a `BLOCKED` finding and stops the session.
 * Nothing is dropped after the campaign without separate Driver approval.
@@ -25,10 +27,10 @@ The order was changed in Phase 9 package D to save compute. All 14 original step
 From a clean checkout of the campaign commit, with the SDK environment of [databricks_agent_operations.md](databricks_agent_operations.md):
 
 ```powershell
-python -m tests.runtime_campaign.run --profile <name> --campaign <32 hex> --receipts <folder outside the repository> --approval APPROVE_PHASE_9_TEST_ONLY:<32 hex> --stop-after probes_unknown_outcome
+python -B -m tests.runtime_campaign.run --profile <name> --campaign <32 hex> --receipts <folder outside the repository> --approval APPROVE_PHASE_9_TEST_ONLY:<32 hex> --stop-after probes_unknown_outcome
 ```
 
-The same command without `--stop-after`, or with a later step, continues from the receipts. The commit must be the same. A `FAIL` or `BLOCKED` receipt ends the campaign: correct, commit, and start a new campaign ID.
+The same command without `--stop-after`, or with a later step, continues from the receipts. **`-B` is required:** otherwise Python writes `__pycache__` folders into the checkout, and the campaign refuses to run from a checkout with untracked files. The commit must be the same. A `FAIL` or `BLOCKED` receipt ends the campaign: correct, commit, and start a new campaign ID.
 
 **Part 3 also needs `--alert-confirmed`**, after the operator has seen the alert of step 8. Without it the campaign pauses before step 14 (`PAUSED`), writes no receipt for it, and the command can be repeated with the flag.
 
@@ -60,7 +62,7 @@ Compute runs out for the rest of the day when the quota is used up, so the campa
 
 | # | Step | Max | Action | Expected result | Stop condition | Leaves behind |
 | ---: | --- | ---: | --- | --- | --- | --- |
-| 1 | `preflight` | 3 min | Check isolation, the deployed job (tasks, commit, paused, idle, failure alert), guards, unfinished work, and the 21 production targets | All checks pass; baseline recorded | Other commit or tasks, active schedule or run, **no alert address**, held guard, unfinished run | Nothing |
+| 1 | `preflight` | 3 min | Check isolation, the deployed job (tasks, commit, paused, idle, failure alert), guards, unfinished work, and the 21 production targets | All checks pass; baseline recorded | Other commit or tasks, active schedule or run, **no usable alert address**, held guard, unfinished run | Nothing |
 | 2 | `apply_scripts` | 3 min | Apply the reviewed scripts 19 and 20 | 3 `Serializable` tables, 5 constraints, guard free, health table and volume | Digest mismatch, SQL error, missing constraint | Tables of scripts 19 and 20 |
 | 3 | `probes_provision` | 3 min | Create the campaign tables | Same constraints, guard at generation 0 | Any difference | `joblens.test.pub9_<campaign>_*` |
 | 4 | `probes_compatibility` | 5 min | All adapter statements, all constraints, 2,000,000 bytes, six trailing line breaks, damaged guard rows, **logger hygiene** with two threads | All pass; no parameter in any log | An accepted bad row, a leaked parameter | Rows in campaign tables |

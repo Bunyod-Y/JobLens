@@ -122,12 +122,12 @@ The snapshot of the previous night stays live until the pointer is replaced in o
 | --- | --- | --- |
 | Published | `COMPLETE` | The new one |
 | Failed with a known outcome | `FAILED`, both guards free | The previous one, with two exceptions. **A right that is proven denied** withdraws every stored snapshot of the source. **Rights that cannot be read right after the pointer was replaced** withdraw the new snapshot, and the previous one is already superseded: no snapshot is live |
-| Interrupted, or a write without a known outcome | `INTERRUPTED`. The admission guard stays held. The publisher guard also stays held if a file or the pointer may still change | The previous or the new one, always complete |
+| Interrupted, or a write without a known outcome | `INTERRUPTED`. The admission guard stays held. The publisher guard also stays held while any write of the publication may still land | The previous or the new one, always complete |
 
 The task never repeats a write whose outcome is unknown. How a night knows that:
 
 * `rehearse_publication` stores `STARTED` in the row of the night before it calls the publisher. Only a success replaces it, or a failure in which every write has a known outcome and the pointer does not name the new snapshot. The adapters count writes without a known outcome, because the publisher reports the first cause of a failure and not a later lost write.
-* A crash, a cancellation or a lost answer therefore leaves `STARTED`, and the night closes as `INTERRUPTED`. This also covers lost writes of the registry and of the publisher guard itself, after which the publisher guard is free.
+* A crash, a cancellation or a lost answer therefore leaves `STARTED`, and the night closes as `INTERRUPTED`. This also covers a lost acquisition of the publisher guard, after which that guard is still free.
 * A refusal of a later attempt does not remove the mark of an earlier one. Only a success does.
 * A repair of the same job run is always allowed. Another job run needs the proof of section 4. That proof covers all statements, so nothing can land after it.
 
@@ -154,7 +154,7 @@ Start with the message of the first failed task. `metadata_pipeline_executions` 
 | "Gold run ... is unfinished" and the guard is free | Repair the job run that started it |
 | "The publisher guard is held" or `publication_ownership_unsettled` | The previous snapshot is still served. Follow section 7 of [snapshot_publisher.md](snapshot_publisher.md): prove that the job run and its statements ended, release exactly the recorded owner with Driver approval, then repair the same job run |
 | "The publication tables cannot be read" | Setup script 19 is missing or access failed. Nothing was started |
-| `publication_unsettled` | A write of the publication has no known outcome, but the publisher guard is free. Repair the same job run: the publisher reads the state first and continues or refuses. If the repair is refused for another reason, the next night takes over once the end of this job run is proven |
+| `publication_unsettled` | The publisher guard is free, but the publication did not end cleanly: a write got no answer and was then seen to have landed, taking the guard itself got no answer, or the new snapshot is live and the registry is not finished. Repair the same job run: the publisher reads the state first and continues or refuses. If the repair is refused for another reason, the next night takes over once the end of this job run is proven |
 | The snapshot is `FAILED`, `EXPIRED` or `REVOKED` | It is never published again. Start the job with a new `label` |
 | "The snapshot was superseded" and nothing is live | The rights could not be read right after the activation. Restore the access. Then start the job with a new `label`, or restore the snapshot with an explicit rollback while it has not expired |
 | `publication_not_live` | The snapshot expired before the night was closed, or something changed the pointer after the publication, for example a revocation. Check the publication registry before a repair |

@@ -748,9 +748,177 @@ class KilledPublisher(unittest.TestCase):
                 return real(text, args)
             with mock.patch.object(h.spark, "sql", sql), self.assertRaises(KeyboardInterrupt):
                 h.publisher.publish(RUN_A)
-            # Storage that never applies a write later may release, all other storage may not.
-            self.assertEqual(h.guard.inspect()["owner"] is None, settled)
+            # What the storage promises about its own writes says nothing about the registry.
+            self.assertIsNotNone(h.guard.inspect()["owner"])
             self.assertEqual((h.local.open_writes, h.registry.open_writes, h.guard.open_writes), (0, 1, 0))
+
+    # Every guarded operation, called directly on the publisher and not through the nightly job.
+    DIRECT = {**OPERATIONS,
+              "revocation of an old snapshot": (2, lambda h: h.publisher.revoke(A, reason="legal takedown")),
+              "enforcement after a denial": (2, lambda h: (h.authority.revoke(
+                  "test_publisher", "CDN_DISTRIBUTION"), h.publisher.enforce()))}
+
+    def free(self, h):
+        """What an operator does after proving that the old publisher and its statements ended."""
+        state = h.guard.inspect()
+        h.guard.force_release(generation=state["generation"], token=state["owner"]["token"],
+                              holder=state["owner"]["holder"], confirmation=TERMINATION_CONFIRMED)
+
+    def lose(self, h, number, landed=False):
+        """Write ``number`` gets no answer. Returns the list that receives it, and in which a
+        later identical statement would show up as a second entry."""
+        real, lost = h.spark.sql, []
+
+        def sql(text, args=None):
+            if not text.startswith(("SELECT", "DESCRIBE")) and h.spark.count + 1 == number and not lost:
+                lost.append((text, args))
+                h.spark.count += 1
+                if landed:
+                    real(text, args)
+                raise DeltaError()
+            lost.extend([(text, args)] if (text, args) in lost else [])
+            return real(text, args)
+        return mock.patch.object(h.spark, "sql", sql), lost
+
+    def writes(self, live, operation):
+        h = self.world(live)
+        operation(h)
+        return h.spark.count, h
+
+    def test_a_direct_caller_never_gives_up_the_guard_while_a_write_may_still_land(self):
+        for name, (live, operation) in self.DIRECT.items():
+            total, _ = self.writes(live, operation)
+            self.assertGreater(total, 4)
+            for number in range(1, total + 1):
+                with self.subTest(operation=name, write=number):
+                    h = self.world(live)
+                    before = h.guard.inspect()["generation"]
+                    patch, lost = self.lose(h, number)
+                    with patch, self.assertRaises(UnsettledWrite):
+                        operation(h)
+                    state = h.guard.inspect()
+                    self.assertEqual(len(lost), 1)  # never sent a second time
+                    if number == 1:  # the acquisition itself: nobody owns the guard yet
+                        self.assertEqual((state["owner"], state["generation"], h.spark.count), (None, before, 1))
+                        h.spark.sql(*lost[0]).collect()
+                        state = h.guard.inspect()
+                    self.assertEqual(state["generation"], before + 1)
+                    with self.assertRaises(PublisherBusy):  # nobody else may act, and it is not stolen
+                        h.new_publisher().reconcile()
+                    # The late commit arrives while the guard is still owned.
+                    h.spark.sql(*lost[0]).collect() if 1 < number else None
+                    if number == total:  # it was the release
+                        self.assertIsNone(h.guard.inspect()["owner"])
+                    else:
+                        self.assertEqual(h.guard.inspect(), state)
+                        self.free(h)
+                    publisher = h.new_publisher()
+                    publisher.reconcile()
+                    self.assertIsNone(h.guard.inspect()["owner"])
+                    self.assertEqual(sum(item.status == PUBLISHED for item in h.registry.list()),
+                                     0 if h.pointer() is None else 1)
+
+    def test_a_write_that_landed_without_an_answer_frees_the_guard_as_before(self):
+        for name, (live, operation) in self.DIRECT.items():
+            total, clean = self.writes(live, operation)
+            for number in range(1, total + 1):
+                with self.subTest(operation=name, write=number):
+                    h = self.world(live)
+                    patch, _ = self.lose(h, number, landed=True)
+                    try:
+                        with patch:
+                            operation(h)
+                    except UnsettledWrite:
+                        self.fail("the write is visible, so its outcome is known")
+                    except StorageError:
+                        pass
+                    self.assertIsNone(h.guard.inspect()["owner"])
+                    h.publisher.reconcile()
+
+    def test_an_operation_that_goes_on_after_a_lost_registry_write_still_keeps_the_guard(self):
+        """A revocation passes over a failed reconciliation on purpose, and then succeeds."""
+        for revoked, dead in ((A, False), (B, True)):
+            with self.subTest(revoked=revoked):
+                h = self.world(1)
+                with mock.patch.object(h.publisher, "_finalize", side_effect=ZeroDivisionError), \
+                        self.assertRaises(ZeroDivisionError):
+                    h.publisher.publish(RUN_B)  # live, but the registry does not know it yet
+                h.spark.count = 0
+                patch, lost = self.lose(h, 2)  # the reconciliation writes the record of B
+                if dead:  # the revocation wrote the same record: the lost revision is gone for good
+                    with patch:
+                        self.assertEqual(h.publisher.revoke(B, reason="legal takedown").status, REVOKED)
+                    stored = h.registry.get(B)
+                    h.spark.sql(*lost[0]).collect()
+                    self.assertEqual((h.registry.get(B), h.guard.inspect()["owner"]), (stored, None))
+                    continue
+                with patch, self.assertRaises(UnsettledWrite):
+                    h.publisher.revoke(A, reason="legal takedown")
+                self.assertIn("publication_registry", lost[0][0])
+                self.assertEqual(h.registry.get(A).status, REVOKED)  # the withdrawal was not held up
+                self.assertEqual(h.guard.inspect()["owner"]["holder"], f"revoke:{A}")
+                self.assertEqual(len(h.registry.unresolved_writes()), 1)
+                h.spark.sql(*lost[0]).collect()
+                self.assertEqual(h.registry.unresolved_writes(), ())
+                self.assertIsNotNone(h.guard.inspect()["owner"])  # a late commit releases nothing
+                self.free(h)
+                h.publisher.reconcile()
+                self.assertEqual((h.registry.get(B).status, h.pointer()["snapshot_id"]), (PUBLISHED, B))
+
+    def test_a_lost_delete_of_a_pending_takedown_is_not_repeated(self):
+        """The reconciliation continues the takedown, fails, and the operation reaches it again."""
+        for name, operation in (("revoke", lambda h: h.publisher.revoke(A, reason="legal takedown")),
+                                ("enforce", lambda h: h.publisher.enforce())):
+            for number in (2, 3, 4):  # the manifest and the two other files
+                with self.subTest(operation=name, write=number):
+                    h = self.world(2)
+                    if name == "enforce":
+                        h.authority.revoke("test_publisher", "CDN_DISTRIBUTION")
+                    with mock.patch.object(h.publisher, "_takedown", side_effect=ZeroDivisionError), \
+                            self.assertRaises(ZeroDivisionError):
+                        h.publisher.revoke(A, reason="legal takedown")
+                    h.spark.count = 0
+                    patch, lost = self.lose(h, number)
+                    with patch, self.assertRaises(UnsettledWrite):
+                        operation(h)
+                    self.assertTrue(lost[0][0].startswith("DELETE"))
+                    self.assertEqual((len(lost), h.guard.inspect()["owner"]["holder"].split(":")[0]), (1, name))
+                    if name == "enforce":  # the live snapshot does not wait for the old one
+                        self.assertIsNone(h.pointer())
+                    if number % 2:
+                        h.spark.sql(*lost[0]).collect()  # lands late, or never
+                    self.free(h)
+                    self.assertEqual(h.publisher.revoke(A, reason="legal takedown").status, REVOKED)
+                    self.assertFalse([key for key in h.files() if A in key])
+                    self.assertIsNone(h.guard.inspect()["owner"])
+
+    def test_a_refusal_whose_release_was_lost_says_so_and_shows_the_owner(self):
+        h = self.world(1)
+        h.authority.fail = TimeoutError()
+        with self.assertRaises(PublicationBlocked):
+            h.publisher.publish(RUN_B)
+        total, h = h.spark.count, self.world(1)
+        h.authority.fail = TimeoutError()
+        patch, lost = self.lose(h, total)
+        with patch, self.assertRaises(PublicationBlocked) as caught:
+            h.publisher.publish(RUN_B)
+        self.assertIn("owner = NULL", lost[0][0])
+        self.assertIn("guard was not released", caught.exception.__notes__[0])
+        self.assertEqual(h.guard.inspect()["owner"]["holder"], f"publish:{B}")
+
+    def test_a_table_that_cannot_be_read_settles_nothing(self):
+        h = self.world(0)
+        patch, _ = self.lose(h, 2)
+        real = da.DeltaPublicationRegistry._query
+
+        def query(adapter, text, **args):
+            if h.registry.open_writes:
+                raise RegistryConflict("no answer")
+            return real(adapter, text, **args)
+        with patch, mock.patch.object(da.DeltaPublicationRegistry, "_query", query), \
+                self.assertRaises(UnsettledWrite):
+            h.publisher.publish(RUN_A)
+        self.assertIsNotNone(h.guard.inspect()["owner"])
 
     def test_only_writes_without_a_known_outcome_are_counted(self):
         h = self.world(1)

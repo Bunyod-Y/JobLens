@@ -1,5 +1,6 @@
 """The whole campaign against local stand-ins: real orchestrator, publisher, health check and
 driver. Only the Databricks layer and the data stages are replaced."""
+import builtins
 from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
@@ -7,6 +8,8 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
@@ -18,7 +21,7 @@ from data_platform.publishing.guard import TERMINATION_CONFIRMED
 from tests.orchestration.durable_support import DurableWorld
 from tests.publishing.delta_support import DeltaError
 from tests.publishing_runtime import probes
-from tests.runtime_campaign import driver, platform as real, run, steps
+from tests.runtime_campaign import driver, origins, platform as real, run, steps
 from tests.runtime_campaign.test_driver import _init_clean_repo
 from tests.runtime_campaign.test_probes import CampaignFakeDelta
 
@@ -26,6 +29,31 @@ COMMIT = "a" * 40  # what the stand-in records as deployed commit
 PROBES = {"provision": {"publisher_guard": {"constraints": [1, 2]}}, "compatibility": ["ok"] * 50,
           "logger_hygiene": {"failed_statements": 2, "control_logged": True},
           "unknown_outcome": {"interrupted": True, "landed": False, "condition": None}}
+
+
+REAL_IMPORTS = """
+import ast, sys
+root, name, front = sys.argv[1:]
+sys.path.insert(0, root)
+from tests.runtime_campaign import origins
+file = root + "/" + name
+tree = ast.parse(open(file, encoding="utf-8").read())
+keep = [node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom)) or ast.unparse(node).startswith(("sys.", "require_checkout"))]
+split = next(i for i, node in enumerate(keep) if "sys.path.insert" in ast.unparse(node)) + 1
+run = lambda nodes: exec(compile(ast.Module(nodes, []), file, "exec"), space)
+space = {"__file__": file, "__name__": "campaign"}
+try:
+    with origins.only(root) as finder:
+        run(keep[:split])
+        if front:
+            sys.path.insert(0, front)
+        run(keep[split:])
+    good, bad = origins.loaded(root)
+    assert not bad and any(item.endswith(".fixtures") for item in good), (good, bad)
+    print("candidate")
+except origins.CheckoutMismatch:
+    print("refused")
+"""
 
 
 class LocalPlatform:
@@ -180,7 +208,8 @@ class CampaignCase(unittest.TestCase):
             "kind": armed["kind"], "winner": "A", "loser_error": "X", "loser_conflicts": []})
         self.replace(steps, "production_state", lambda spark: [
             {"target": name, "rows": self.platform.production.get(name, 0)} for name in steps.PRODUCTION])
-        self.replace(steps, "data_platform", NS(__file__=str(self.root / "data_platform" / "__init__.py")))
+        self.approved = steps.Steps._approved_checkout
+        self.replace(steps.Steps, "_approved_checkout", lambda self: 1)  # the modules are not in the temporary checkout
         self.replace(steps.Steps, "integration_scripts", lambda self: {"test_bronze_ingestion": "35/35"})
 
     def replace(self, owner, name, value):
@@ -493,19 +522,134 @@ class Scripts(CampaignCase):
     def setUp(self):
         self.original, self.names = steps.Steps.integration_scripts, steps.SCRIPTS
         super().setUp()
+        self.replace(steps.Steps, "_approved_checkout", self.approved)
+        self.replace(origins, "GUARDED", ("qa_app", "qa_tests"))
+        self.addCleanup(self.forget)
         self.replace(steps, "SCRIPTS", {"tests/a.py": 35, "tests/b.py": 2})
         (self.root / "tests").mkdir(exist_ok=True)
 
     def scripts(self, first, second="print('SUMMARY: 2/2 PASS')"):
         for name, text in (("a", first), ("b", second)):
             (self.root / "tests" / f"{name}.py").write_text(text, encoding="utf-8")
-        return self.original(steps.Steps(self.platform, self.config, COMMIT))
+        return self.original(steps.Steps(self.platform, self.config, self.commit_all()))
+
+    def commit_all(self):
+        for command in (["add", "-A"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.check_call(["git", "-C", str(self.root), *command], stderr=subprocess.DEVNULL)
+        return subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
+
+    def forget(self):
+        for name in [name for name in sys.modules if name.split(".")[0] in ("qa_app", "qa_tests")]:
+            del sys.modules[name]
+
+    def project(self, folder, mark):
+        """A checkout like ours: one regular package, and test folders without __init__.py."""
+        for name in ("qa_app/__init__.py", "qa_app/core.py", "qa_tests/silver/fixtures.py", "qa_tests/bronze/fixtures.py"):
+            path = Path(folder) / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"import builtins; builtins.qa_seen.append(({mark!r}, __name__))\n", encoding="utf-8")
+
+    def stale(self):
+        """The candidate and an older checkout that is on the path before it."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.project(self.root, "candidate")
+        self.project(folder.name, "stale")
+        builtins.qa_seen = []
+        self.addCleanup(lambda: vars(builtins).pop("qa_seen", None))
+        before = list(sys.path)
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), before))
+        sys.path.insert(0, str(self.root))
+        return folder.name
+
+    IMPORTS = "import qa_app.core, qa_tests.silver.fixtures\nprint('SUMMARY: 35/35 PASS')\n"
+
+    def test_modules_of_the_candidate_are_accepted_and_counted(self):
+        self.stale()
+        found = self.scripts(self.IMPORTS)
+        self.assertEqual(found["modules_from_the_checkout"], 5)
+        self.assertEqual({mark for mark, _ in builtins.qa_seen}, {"candidate"})
+
+    def test_an_older_checkout_on_the_path_is_refused_before_its_code_runs(self):
+        for early in ("", "import qa_app.core\n", "import qa_tests.bronze.fixtures\n"):
+            for swallow in (False, True):
+                with self.subTest(loaded_before=early, swallowed=swallow):
+                    self.forget()
+                    old = self.stale()
+                    code = self.IMPORTS if not swallow else (
+                        "try:\n    import qa_tests.silver.fixtures\nexcept Exception:\n    pass\nprint('SUMMARY: 35/35 PASS')\n")
+                    with self.assertRaises(origins.CheckoutMismatch) as caught:
+                        self.scripts(f"import sys\n{early}sys.path.insert(0, {old!r})\n{code}")
+                    self.assertNotIn("stale", {mark for mark, _ in builtins.qa_seen})
+                    self.assertNotIn(old, str(caught.exception))
+                    self.assertFalse([item for item in sys.meta_path if isinstance(item, origins._Finder)])
+
+    def test_a_foreign_module_that_is_already_loaded_stops_before_the_first_script(self):
+        old = self.stale()
+        sys.path.insert(0, old)
+        import qa_tests.silver.fixtures  # noqa: F401  (from the older checkout)
+        sys.path.remove(old)
+        with self.assertRaises(origins.CheckoutMismatch), origins.only(self.root):
+            self.fail("the block was entered")
+        started = len(builtins.qa_seen)
+        with self.assertRaises(origins.CheckoutMismatch):
+            self.scripts("import builtins; builtins.qa_seen.append('ran'); print('SUMMARY: 35/35 PASS')")
+        self.assertEqual(len(builtins.qa_seen), started)
+
+    def test_another_commit_or_a_changed_file_stops(self):
+        self.scripts("print('SUMMARY: 35/35 PASS')")
+        with self.assertRaisesRegex(origins.CheckoutMismatch, "campaign commit"):
+            self.original(steps.Steps(self.platform, self.config, "b" * 40))
+        with self.assertRaises(origins.CheckoutMismatch):  # changed while the scripts ran
+            self.scripts(f"open({str(self.root / 'new.py')!r}, 'w').close(); print('SUMMARY: 35/35 PASS')")
+
+    def test_the_receipt_names_the_reason_and_no_folder(self):
+        old = self.stale()
+        (self.root / "tests" / "a.py").write_text(f"import sys\nsys.path.insert(0, {old!r})\n{self.IMPORTS}")
+        commit = self.commit_all()
+        handlers = {spec.name: lambda _: {"summary": {}} for spec in driver.STEPS}
+        handlers["integration_scripts"] = lambda _: self.original(steps.Steps(self.platform, self.config, commit))
+        report = driver.run_campaign(self.config, handlers)
+        self.assertEqual((report.status, report.stopped_at), ("FAIL", "integration_scripts"))
+        receipt = self.receipt("integration_scripts")
+        self.assertEqual((receipt["error_code"], receipt["summary"]), ("CHECKOUT_MISMATCH", {}))
+        self.assertNotIn(Path(old).name, json.dumps(receipt))
+
+    def test_the_imports_of_the_real_scripts_come_from_this_checkout_only(self):
+        """The import lines of all five scripts run in a new process, with and without an older
+        checkout in front of the path. The rest of the scripts needs a workspace. Started
+        directly, a script also refuses modules that were loaded before it."""
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as old:
+            for kind in ("bronze", "silver"):
+                path = Path(old) / "tests" / kind / "fixtures.py"
+                path.parent.mkdir(parents=True)
+                path.write_text("raise SystemExit('old code ran')", encoding="utf-8")
+            for name in self.names:
+                for front in ("", old):
+                    with self.subTest(script=name, older_checkout=bool(front)):
+                        done = subprocess.run([sys.executable, "-B", "-c", REAL_IMPORTS, str(root), name, front],
+                                              capture_output=True, text=True, cwd=root)
+                        self.assertEqual((done.returncode, done.stdout.strip()),
+                                         (0, "refused" if front else "candidate"), done.stderr[-600:])
+            for kind in ("bronze", "silver"):
+                (Path(old) / "tests" / kind / "fixtures.py").write_text("MOCK_SOURCE = ''", encoding="utf-8")
+            for name in self.names:
+                with self.subTest(script=name, started="directly"):
+                    # Without a session class the script cannot start Spark if the check is missing.
+                    code = ("import pyspark.sql, runpy, sys; pyspark.sql.SparkSession = None; sys.path.insert(0, sys.argv[1]); __import__(sys.argv[2]); "
+                            "sys.path.pop(0); runpy.run_path(sys.argv[3], run_name='direct')")
+                    module = f"tests.{name.split('/')[1]}.fixtures"
+                    done = subprocess.run([sys.executable, "-B", "-c", code, old, module, str(root / name)],
+                                          capture_output=True, text=True, cwd=root)
+                    self.assertEqual((done.returncode, done.stdout), (1, ""))
+                    self.assertIn(f"CheckoutMismatch: not from the checkout of this script: {module}", done.stderr)
 
     def test_results_are_counted_and_the_path_is_restored(self):
         import sys
         before = list(sys.path)
         found = self.scripts("import sys; sys.path.insert(0, 'X'); print('x\\nSUMMARY: 35/35 PASS')")
-        self.assertEqual((found, sys.path), ({"a": "35/35", "b": "2/2"}, before))
+        self.assertEqual((found, sys.path), ({"a": "35/35", "b": "2/2", "modules_from_the_checkout": 0}, before))
 
     def test_failures_and_unfinished_scripts_stop(self):
         with self.assertRaises(driver.StepBlocked) as caught:
@@ -524,6 +668,9 @@ class Scripts(CampaignCase):
             self.assertIn("SUMMARY: {passed}/{len(RESULTS)} PASS", text)
             self.assertEqual(len(set(re.findall(r'record\("([A-Z]+-\w+)"', text))), self.names[name])
             self.assertNotIn("unittest", text)  # it needs a workspace, not a test runner
+        for path in (root / "tests").rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"sys\.path\.insert\(0, .{0,3}/Workspace", path.name)
 
 
 class NewProbes(unittest.TestCase):
@@ -721,6 +868,13 @@ class Databricks(unittest.TestCase):
 
 
 class Command(CampaignCase):
+    def test_the_documented_command_leaves_the_checkout_clean(self):
+        """Without -B Python writes __pycache__ first, and the campaign then refuses to start."""
+        manifest = Path(run.ROOT, "docs", "phase_9_runtime_manifest.md").read_text(encoding="utf-8")
+        for text in (manifest, run.__doc__):
+            self.assertRegex(text, r"python -B -m tests\.runtime_campaign\.run")
+            self.assertNotRegex(text, r"python -m tests\.runtime_campaign")
+
     def test_nothing_is_opened_without_approval_and_a_clean_checkout(self):
         arguments = ["--profile", "TEST", "--campaign", self.campaign, "--receipts", str(self.receipts)]
         with mock.patch.object(run, "ROOT", self.root), mock.patch.object(real, "DatabricksPlatform") as opened:

@@ -55,12 +55,14 @@ class SnapshotStorage(ABC):
                 cache_control: str) -> str                                      # PreconditionFailed
     def delete(self, key: str, *, expected_version: str) -> None
     def purge(self, keys) -> None                             # default: UnsupportedCapability
+    def unresolved_writes(self) -> tuple                      # raised, and may still take effect
 
 class PublicationRegistry(ABC):
     def get(self, snapshot_id: str) -> PublicationRecord | None
     def create(self, record: PublicationRecord) -> PublicationRecord
     def update(self, record: PublicationRecord, *, expected_revision: int) -> PublicationRecord
     def list(self) -> tuple
+    def unresolved_writes(self) -> tuple                      # as in SnapshotStorage
 
 class PublisherGuard(ABC):
     def acquire(self, holder: str) -> GuardClaim              # PublisherBusy
@@ -68,6 +70,7 @@ class PublisherGuard(ABC):
     def release(self, claim: GuardClaim) -> None
     def inspect(self) -> dict
     def force_release(self, *, generation: int, token: str, holder: str, confirmation: str) -> None
+    def unresolved_writes(self) -> tuple                      # as in SnapshotStorage
 
 class SnapshotExporter(ABC):
     format_id: str; schema_version: int; pointer_path: str
@@ -324,8 +327,9 @@ What remains: a bounded window. Between the preflight check and the post-activat
 * One owner at a time, identified by a random token and a generation that only grows. `acquire` fails with `PublisherBusy`; it never waits.
 * Ownership never expires and is never stolen. A timeout proves nothing about a stalled publisher.
 * `LocalPublisherGuard.provision()` creates the state once. The constructor never does, and a missing or invalid state file is `OwnershipLost`: recreating it on use would reset the generation while an earlier owner may still be running.
-* The guard is released when an operation returns and when it fails with a known outcome. That is safe because a repeated write cannot overwrite an artifact or a record, and the pointer moves only by compare-and-swap.
-* The guard is deliberately kept on `UnsettledWrite`: a pointer write or an artifact upload failed without a known outcome on storage that does not declare settled writes, so it may still land (a version file appearing after its takedown, a pointer appearing after a revocation). Nobody may act until that is resolved.
+* The guard is released when an operation returns and when it fails with a known outcome, and in both cases only when no adapter reports an unresolved write. That is safe because a repeated write cannot overwrite an artifact or a record, and the pointer moves only by compare-and-swap.
+* The guard is deliberately kept on `UnsettledWrite`: a write failed without a known outcome and may still land (a version file appearing after its takedown, a pointer appearing after a revocation). Nobody may act until that is resolved. This covers the storage, the registry and the guard itself, and also an operation that went on after the failed write and otherwise succeeded, as a revocation does after a failed reconciliation.
+* Two cases differ. If **taking** the guard has no known outcome, it is free now and may become owned later. If **releasing** it has no known outcome, the operation is complete and only the release is open.
 * For the same reason it is kept on such storage when the process is interrupted from outside (`KeyboardInterrupt`, `SystemExit`, a cancelled task): the interruption can hit a write that continues without the publisher.
 * A hard kill leaves the guard owned. Every guarded operation, including `revoke()`, then fails with `PublisherBusy` until an operator releases it. `status()` is read-only and still works, also when the stored pointer is unreadable (it then reports `unreadable: true`). An unreadable pointer is damage from outside the protocol: `revoke()` and `enforce()` proceed past it, everything else stops until an operator removes it.
 

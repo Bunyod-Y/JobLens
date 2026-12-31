@@ -17,15 +17,19 @@ BR-01). joblens.test only; no production writes.
 
 import sys
 import time
+from pathlib import Path
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, "/Workspace/Users/bunyodyokubov3102@gmail.com/JobLens")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # this checkout first
 
 from pyspark.sql import SparkSession
 
 from data_platform.bronze import bronze_writer as bw
 from data_platform.bronze import hash_reconciliation as hr
 import tests.bronze.fixtures as fixtures
+from tests.runtime_campaign.origins import require_checkout
+
+require_checkout(Path(__file__).resolve().parents[2])  # also when older modules were already loaded
 
 
 spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()

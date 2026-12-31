@@ -156,6 +156,12 @@ class PublicationRegistry(ABC):
         """Replace the record only if its stored revision is the expected one."""
 
     @abstractmethod
+    def unresolved_writes(self) -> tuple:
+        """Ids of writes of this adapter that raised and may still take effect. Empty when every
+        failed write is known to have landed or to be dead. The publisher never gives up its
+        guard while one is left. A wrapper must pass the answer of the inner adapter on."""
+
+    @abstractmethod
     def list(self) -> tuple: ...
 
 
@@ -168,6 +174,9 @@ class LocalPublicationRegistry(PublicationRegistry):
         self._staging = self._directory / _localfs.STAGING
         _localfs.make_directory(self._records)
         self._lock = self._directory / ".jl-registry.lock"
+
+    def unresolved_writes(self):
+        return ()  # local writes are synchronous: one that raised is over
 
     @property
     def location(self) -> Path:

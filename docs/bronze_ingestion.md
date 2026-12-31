@@ -191,7 +191,7 @@ manual test-table reset) and `tests/bronze/test_bronze_ingestion.py`
 Run (test-only entry point, from any Spark session with the repo on sys.path):
 
 ```python
-import runpy  # or exec the file source; see tests/bronze/test_bronze_ingestion.py header
+import runpy  # not exec: the script finds its checkout by its file name and refuses modules of another one
 ```
 
 The suite prints one evidence line per test and `SUMMARY: n/35 PASS`.

@@ -289,8 +289,9 @@ class InterruptedPublication(NightCase):
                     try:
                         world.task("rehearse_publication", **night)
                     except PublicationError as failure:
-                        self.assertEqual(world.publisher()["owner"] is not None, isinstance(failure, UnsettledWrite)
-                                         or "publisher_guard" in str(failure) and fault == "before" and number == total)
+                        # A lost statement keeps the guard. The first write is the acquisition itself.
+                        self.assertEqual(world.publisher()["owner"] is not None, fault == "before" and number > 1)
+                        self.assertEqual(isinstance(failure, UnsettledWrite), fault == "before")
                     else:
                         self.assertEqual(world.live_files(), new)
                         continue
@@ -306,10 +307,11 @@ class InterruptedPublication(NightCase):
                     self.assertEqual(world.night(tasks=LAST, **night), {})
                     self.assertEqual(world.live_files(), new)
 
-    def test_a_lost_guard_or_registry_write_keeps_admission_until_the_run_is_proven_to_have_ended(self):
-        """The publisher guard is free then, so only the night itself remembers the open write."""
+    def test_a_lost_write_keeps_admission_and_the_publisher_until_an_operator_acted(self):
+        """Every write: also of the registry, and the acquisition of the guard itself, after which
+        the guard is still free and only the night remembers the open write."""
         total, _ = self.total()
-        free = []
+        lost = []
         for number in range(1, total + 1):
             world, night = self.ready()
             world.spark.fault = {number: "before"}
@@ -319,29 +321,31 @@ class InterruptedPublication(NightCase):
                 pass
             else:
                 continue
-            if world.publisher()["owner"] is not None:
-                continue
-            free.append(number)
+            lost.append(number)
             with self.subTest(write=number):
+                self.assertEqual(world.publisher()["owner"] is not None, number > 1)
                 with self.assertRaises(ExecutionIncomplete):
                     world.task("close_execution", **night)
-                self.assertEqual(world.row(**night).error_code, "publication_unsettled")
+                self.assertEqual(world.row(**night).error_code,
+                                 "publication_ownership_unsettled" if number > 1 else "publication_unsettled")
                 later, calls = self.day(world, 2), len(world.calls)
                 self.assertIsInstance(world.night(**later)["open_execution"], Refused)  # no proof
                 self.assertEqual(len(world.calls), calls)
                 # The proof covers every statement, so the lost one landed before it or never.
                 world.land()
                 world.ended = {"2"}
-                errors = world.night(**later)
-                if number == 1:  # the acquisition of the guard landed: an operator releases it
+                if number == total:  # the release of the guard landed: nothing is left to free
+                    self.assertIsNone(world.publisher()["owner"])
+                else:
+                    errors = world.night(**later)
                     self.assertIn("publisher guard is held", str(errors["open_execution"]))
                     self.assertEqual(len(world.calls), calls)
                     self.free_publisher(world)
-                    errors = world.night(**later)
+                errors = world.night(**later)
                 self.assertEqual((errors, world.live_id()), ({}, world.sid(**later)))
                 self.assert_settled(world)
-        self.assertIn(1, free)
-        self.assertGreater(len(free), 3)
+        self.assertEqual((lost[0], lost[-1]), (1, total))
+        self.assertGreater(len(lost), 8)
 
     def test_an_interruption_that_the_process_survives_keeps_ownership(self):
         total, new = self.total()

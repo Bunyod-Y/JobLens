@@ -96,6 +96,25 @@ class Checker(unittest.TestCase):
         self.jobs.settings.email_notifications = None
         self.check("WARN", True)
 
+    def test_blank_and_missing_alert_addresses_are_no_alert(self):
+        """The campaign preflight reads the same job through the same function."""
+        from tests.runtime_campaign.platform import DatabricksPlatform
+        self.jobs.settings.schedule.pause_status = "PAUSED"
+        self.jobs.settings.tasks = []
+        secret = "someone.private"
+        for addresses, usable in ((None, 0), ([], 0), ([""], 0), (["  "], 0), (["\t\n"], 0), (["\u00a0"], 0), (["\u200b\ufeff"], 0), ([None], 0),
+                                  ([7], 0), (secret, 0), ([secret, " "], 0), ([secret], 1), ((secret, "b"), 2)):
+            with self.subTest(addresses=addresses):
+                self.jobs.settings.email_notifications = Row(on_failure=addresses)
+                text = self.check("OK" if usable else "WARN", True)
+                self.assertEqual("no failure alert address" in text, not usable)
+                found = DatabricksPlatform("chosen", Row(jobs=self.jobs))
+                found._job_id = 17
+                self.assertEqual(found.job()["alerts"], usable)
+                self.assertNotIn(secret, text + repr(found.job()))
+        self.jobs.settings.email_notifications = None
+        self.assertEqual(ops.alert_count(self.jobs.settings), 0)
+
     def test_late_or_missing_night(self):
         self.jobs.latest = [run(26)]
         self.check("OK")

@@ -32,6 +32,19 @@ def age(now, run):
     return (now_ms - start_ms) / 3_600_000
 
 
+def alert_count(settings):
+    """Number of failure alert addresses, 0 when the configuration cannot be used.
+
+    A blank entry makes the whole list unusable: nobody can tell from here whether the
+    remaining addresses still get the mail. Callers report the count, never an address.
+    """
+    addresses = getattr(getattr(settings, "email_notifications", None), "on_failure", None)
+    if not isinstance(addresses, (list, tuple)) or not all(
+            isinstance(a, str) and any(c.isprintable() and not c.isspace() for c in a) for a in addresses):
+        return 0
+    return len(addresses)
+
+
 def job_checks(jobs, now, expect_paused, add):
     matches = list(islice(jobs.list(name=JOB), 2))
     if len(matches) != 1 or not matches[0].job_id:
@@ -47,8 +60,7 @@ def job_checks(jobs, now, expect_paused, add):
         add("CRITICAL", "unexpected schedule " + pause)
     else:
         add("OK", "schedule " + pause)
-    alerts = getattr(getattr(settings, "email_notifications", None), "on_failure", None)
-    if not alerts or not any(isinstance(a, str) and a.strip() for a in alerts):
+    if not alert_count(settings):
         add("WARN", "no failure alert address")
 
     latest = next(iter(jobs.list_runs(job_id=job_id, limit=1)), None)

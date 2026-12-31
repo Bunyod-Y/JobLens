@@ -97,6 +97,7 @@ class SnapshotPublisher:
         if self._ttl_us <= 0:
             raise PublicationBlocked("invalid publisher configuration")
         self._pointer_key = storage_key(self.exporter.pointer_path)
+        self._unanswered = set()
 
     # ----- small helpers ------------------------------------------------------------
 
@@ -120,9 +121,31 @@ class SnapshotPublisher:
             raise PublicationBlocked("the environment does not permit publication",
                                      reasons=problems)
 
+    def _unresolved(self):
+        """Writes of any adapter that raised and may still take effect."""
+        return {(number, write) for number, part in enumerate((self.storage, self.registry, self.guard))
+                for write in part.unresolved_writes()}
+
     @contextmanager
     def _owned(self, holder):
-        claim = self.guard.acquire(holder)
+        """Ownership for one operation. Given up only when no write of it can still land.
+
+        The type of a failure cannot tell that: some steps go on after a failed write, so even
+        an operation that succeeds can leave one behind. Writes left by an earlier operation of
+        this object do not count: the guard was free, so they were settled before its release.
+        """
+        earlier = self._unresolved()
+        try:
+            claim = self.guard.acquire(holder)
+        except UnsettledWrite:
+            raise
+        except StorageError as failure:
+            if self._unresolved() - earlier:
+                raise UnsettledWrite("taking the publisher guard has no known outcome; it may still become "
+                                     "owned, and only an operator may then release it") from failure
+            raise
+        self._unanswered = set()  # deletes of this operation that must not be sent again
+        kept = "a write has no known outcome; the guard stays owned until it is confirmed settled"
         try:
             yield claim
         except UnsettledWrite:
@@ -130,16 +153,28 @@ class SnapshotPublisher:
         except BaseException as failure:
             if not isinstance(failure, Exception) and not self.storage.capabilities.settled_writes:
                 raise  # interrupted from outside, possibly inside a write that goes on without us
+            if self._unresolved() - earlier:
+                if not isinstance(failure, Exception):
+                    raise
+                raise UnsettledWrite(f"{kept} (after {type(failure).__name__})") from failure
             # Releasing after a known failure is safe: a repeated write cannot overwrite
             # an artifact (create-only) or a record (revision check), and the pointer
             # moves only by compare-and-swap. The next owner reconciles before it acts.
             try:
                 self.guard.release(claim)
-            except Exception:
-                pass  # never mask the primary failure; the guard then shows its owner
+            except Exception as other:  # never mask the primary failure; the guard shows its owner
+                failure.add_note(f"In addition, the publisher guard was not released: {type(other).__name__}")
             raise
         else:
-            self.guard.release(claim)
+            if self._unresolved() - earlier:
+                raise UnsettledWrite(kept)
+            try:
+                self.guard.release(claim)
+            except StorageError as failure:
+                if self._unresolved() - earlier:
+                    raise UnsettledWrite("the operation is complete, but the release of the publisher guard "
+                                         "has no known outcome") from failure
+                raise
 
     def _read_pointer(self):
         try:
@@ -783,11 +818,19 @@ class SnapshotPublisher:
             key = storage_key(path)
             try:
                 version = self.storage.read(key).version
+                if (key, version) in self._unanswered:  # reached again after a failed reconciliation
+                    raise StorageError(f"an earlier delete of {key} has no known outcome and is not repeated")
                 self.guard.check(claim)
                 self.storage.delete(key, expected_version=version)
                 removed.append(path)
             except ObjectNotFound:
                 continue
+            except PreconditionFailed:
+                raise
+            except StorageError:
+                if not self.storage.capabilities.settled_writes:
+                    self._unanswered.add((key, version))
+                raise
         stored = self.registry.get(record.snapshot_id)
         self._save(stored, claim, withdrawal={**stored.withdrawal,
                                               "takedown_completed_at": self._stamp()},

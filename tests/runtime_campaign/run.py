@@ -1,6 +1,6 @@
 """Start or resume the runtime campaign. Needs separate Driver approval.
 
-    python -m tests.runtime_campaign.run --profile <name> --campaign <id> --receipts <folder>
+    python -B -m tests.runtime_campaign.run --profile <name> --campaign <id> --receipts <folder>
         --approval APPROVE_PHASE_9_TEST_ONLY:<id> [--stop-after <step>] [--alert-confirmed]
 
 ``--stop-after`` ends a session at a safe point. The same command continues later with the

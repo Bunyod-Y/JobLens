@@ -228,6 +228,9 @@ class FaultyStorage(SnapshotStorage):
     def purge(self, keys):
         self.purged.append(list(keys))
 
+    def unresolved_writes(self):
+        return self.inner.unresolved_writes()
+
     def _step(self, method, key):
         self.counts[method] = self.counts.get(method, 0) + 1
         self.log.append((method, key))
