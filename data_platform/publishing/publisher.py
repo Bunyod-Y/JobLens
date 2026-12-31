@@ -127,7 +127,9 @@ class SnapshotPublisher:
             yield claim
         except UnsettledWrite:
             raise  # a write may still land: nobody else may act, keep ownership
-        except BaseException:
+        except BaseException as failure:
+            if not isinstance(failure, Exception) and not self.storage.capabilities.settled_writes:
+                raise  # interrupted from outside, possibly inside a write that goes on without us
             # Releasing after a known failure is safe: a repeated write cannot overwrite
             # an artifact (create-only) or a record (revision check), and the pointer
             # moves only by compare-and-swap. The next owner reconciles before it acts.

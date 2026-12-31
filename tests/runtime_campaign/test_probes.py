@@ -247,8 +247,10 @@ class ContentionRaces(ProbeCase):
         armed = probes.arm(self.spark, self.campaign, "create_object")
         self.spark.next_error = DeltaError("DELTA_NEW_UNKNOWN_CONFLICT")
         with mock.patch.object(probes, "_barrier", lambda *a: None):
-            with self.assertRaisesRegex(StorageError, "DELTA_NEW_UNKNOWN_CONFLICT"):
+            with self.assertRaisesRegex(StorageError, "DELTA_NEW_UNKNOWN_CONFLICT") as caught:
                 probes.contend(self.spark, armed, "A", "session-A")
+        self.assertEqual((type(caught.exception), caught.exception.names),
+                         (probes.UnlistedConflict, ["DELTA_NEW_UNKNOWN_CONFLICT"]))
         self.assertNotIn("DELTA_NEW_UNKNOWN_CONFLICT", da.CONFLICTS)
 
     def test_judge_rejects_two_winners_wrong_effect_and_same_execution(self):

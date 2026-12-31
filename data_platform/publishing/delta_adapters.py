@@ -104,6 +104,7 @@ def _unlogged():
 
 class _DeltaTable:
     unreadable = StorageError  # raised when a read fails
+    open_writes = 0  # writes of this adapter whose outcome is not known; they may still land
 
     def __init__(self, spark, key, clock=None):
         from data_platform.config import settings
@@ -147,12 +148,17 @@ class _DeltaTable:
         except Exception as exc:
             if _condition(exc) in CONFLICTS:
                 return False
+            self.open_writes += 1
             raise StorageError(self._reason("write has no known outcome", exc)) from None
+        except BaseException:  # interrupted from outside; the statement goes on without us
+            self.open_writes += 1
+            raise
         return True
 
     def _contended(self, ended):
         """Called when a statement changed nothing although its condition still holds."""
         if ended:
+            self.open_writes += 1
             raise StorageError(f"{self._name} does not show a finished write")
 
 

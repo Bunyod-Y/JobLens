@@ -101,30 +101,6 @@ class SyntheticSource(unittest.TestCase):
             self.assertLess(posting["created"], "2026-12-30T19:00:00Z")  # midnight in Tashkent
 
 
-class Rehearsal(unittest.TestCase):
-    def test_the_real_publisher_runs_on_the_test_channel_with_a_30_hour_expiry(self):
-        from tests.publishing import support
-        folders = []
-        real = stages.tempfile.TemporaryDirectory
-
-        def recorded(**options):
-            folder = real(**options)
-            folders.append(Path(folder.name))
-            return folder
-        with (mock.patch("data_platform.publishing.spark_adapters.SparkGoldSnapshotSource",
-                         lambda: support.FakeGold(support.make_gold(support.RUN_A))),
-              mock.patch("data_platform.publishing.spark_adapters.SparkPermissionAuthority",
-                         support.FakeAuthority),
-              mock.patch.object(stages.tempfile, "TemporaryDirectory", recorded)):
-            outcome = stages._rehearse(support.RUN_A)
-        self.assertEqual((outcome["status"], outcome["durable"]), ("PUBLISHED", False))
-        from datetime import datetime
-        published, expires = (datetime.fromisoformat(outcome[name]) for name in ("published_at", "expires_at"))
-        self.assertEqual(expires - published, timedelta(hours=30))
-        self.assertEqual(len(outcome["artifacts"]), 4)
-        self.assertFalse(folders[0].exists())  # nothing outlives the task
-
-
 class SetupScripts(unittest.TestCase):
     def statements(self, name):
         return split_statements((SETUP / name).read_text(encoding="utf-8"))

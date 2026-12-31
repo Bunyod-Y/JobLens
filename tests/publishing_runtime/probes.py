@@ -6,12 +6,17 @@ and no job, service, or public publication is started here.
 Procedure: docs/phase_9_runtime_manifest.md
 """
 from base64 import b64encode
+from contextlib import redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import io
+import logging
 from pathlib import Path
 import re
+import threading
 from time import monotonic, sleep
+import traceback
 from uuid import UUID, uuid4
 
 from data_platform.gold import inputs
@@ -58,6 +63,7 @@ RACES = (
     "acquire_guard",
 )
 MAX_FILE_BYTES = 2_000_000
+SLOW_ROWS = 200_000_000_000  # keeps the interrupted statement busy until it is stopped
 WAIT_SECONDS, POLL_SECONDS = 180, 2
 
 _POINTER_KEY = "data/current.json"
@@ -110,6 +116,14 @@ def name_of(campaign, key):
         "Invalid probe table",
     )
     return f"joblens.test.pub9_{campaign}_{key}"
+
+
+class UnlistedConflict(StorageError):
+    """Delta refused a statement with a condition name the adapters do not know."""
+
+    def __init__(self, names):
+        self.names = sorted(set(names))
+        super().__init__(f"Unlisted Delta conflict condition observed: {self.names}")
 
 
 def _extract_condition(exc):
@@ -512,6 +526,95 @@ def compatibility(spark, campaign, violation=violates):
     return passed
 
 
+# ----- logger hygiene and unknown outcomes ----------------------------------------------
+
+def logger_hygiene(spark, campaign):
+    """Statements that fail analysis, from two threads at once, leave no parameter in any log.
+
+    ``control_logged`` says whether PySpark logs the same failure without the adapter. When it
+    does not, the check passes but proves little on this runtime.
+    """
+    ready(spark)
+    storage, secret = ProbeStorage(spark, campaign), f"hygiene-{uuid4().hex}"
+    text = f"UPDATE {storage._name} SET version = :secret WHERE no_such_column = :secret"
+    seen, failures = [], []
+
+    class Listener(logging.Handler):
+        def emit(self, item):
+            seen.append(f"{item.getMessage()} {item.__dict__}")
+
+    def fail(call):
+        try:
+            call(text, secret=secret)
+        except StorageError as failure:
+            failures.append("".join(traceback.format_exception(failure)))
+
+    listener, output = Listener(), io.StringIO()
+    loggers = [logging.getLogger(), *da._Silence._loggers()]
+    for logger in loggers:
+        logger.addHandler(listener)
+    try:
+        with redirect_stderr(output):
+            threads = [threading.Thread(target=fail, args=(call,)) for call in (storage._write, storage._query)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(120)
+            quiet = secret not in "".join([*seen, *failures, output.getvalue()])
+            try:
+                spark.sql(text, args={"secret": secret}).collect()
+            except Exception:
+                pass
+        control = secret in "".join([*seen, output.getvalue()])
+    finally:
+        for logger in loggers:
+            logger.removeHandler(listener)
+    require(len(failures) == 2, "Both statements must fail with a storage error")
+    require(quiet, "A statement parameter reached a log or a message")
+    return {"failed_statements": len(failures), "control_logged": control}
+
+
+def unknown_outcome(spark, other, campaign, interrupted, pause=sleep, checks=12):
+    """Interrupt a running pointer write from outside and watch what becomes of it.
+
+    ``interrupted(action)`` runs the action in the session ``spark``, interrupts it and returns
+    its exception (None when it finished first) and whether a running statement was really
+    interrupted. A statement that failed on its own proves nothing and fails the probe. Whether
+    the statement lands is recorded. In both cases it must count as unknown, and it must not
+    change anything written after it.
+    """
+    ready(spark)
+    writer, watcher = ProbeStorage(spark, campaign), ProbeStorage(other, campaign)
+    version = watcher._version(_POINTER_KEY)
+    version = watcher.replace(_POINTER_KEY, b'{"seed":true}', expected_version=version, cache_control=POINTER_CACHE)
+    token, late = uuid4().hex, b'{"late":true}'
+    failure, stopped = interrupted(lambda: writer._write(
+        f"UPDATE {writer._name} SET content = unbase64(:content), byte_count = :bytes, content_sha256 = :sha, "
+        f"version = :token WHERE object_key = :key AND version = :expected "
+        f"AND (SELECT COUNT(*) FROM range(0, {SLOW_ROWS})) > 0",
+        content=b64encode(late).decode("ascii"), bytes=len(late), sha=sha256_hex(late), token=token,
+        key=_POINTER_KEY, expected=version))
+    if failure is None:
+        return {"interrupted": False, "landed": watcher._version(_POINTER_KEY) == token}
+    require(stopped is True, "The statement failed before it was interrupted")
+    require(type(failure) is StorageError, f"Not an unknown outcome: {type(failure).__name__}")
+    require(not writer._observed, "An interrupted statement was taken for a conflict")
+    landed = False
+    for _ in range(checks):
+        landed = watcher._version(_POINTER_KEY) == token
+        if landed:
+            break
+        pause(5)
+    newer = b'{"newer":true}'
+    current = watcher.replace(_POINTER_KEY, newer, expected_version=watcher._version(_POINTER_KEY),
+                              cache_control=POINTER_CACHE)
+    for _ in range(checks):  # a statement that lands now finds its version gone
+        pause(5)
+        require(watcher._version(_POINTER_KEY) == current, "A late statement changed a newer pointer")
+    require(watcher.read(_POINTER_KEY).data == newer, "A late statement changed a newer pointer")
+    return {"interrupted": True, "landed": landed, "condition": (writer._unlisted or [None])[-1]}
+
+
 # ----- contention: strictly one race at a time ---------------------------------------
 
 def _barrier_table(campaign):
@@ -671,7 +774,7 @@ def contend(spark, armed, worker, execution):
     except Exception as exc:
         if unlisted:
             # Never swallow an unlisted Delta conflict name: surface it as a finding.
-            raise StorageError(f"Unlisted Delta conflict condition observed: {sorted(set(unlisted))}") from exc
+            raise UnlistedConflict(unlisted) from exc
         if not isinstance(exc, expected_loser):
             raise  # outage or unexpected refusal is not a lost race
         return {

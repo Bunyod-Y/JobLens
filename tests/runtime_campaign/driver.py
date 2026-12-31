@@ -68,6 +68,11 @@ class StepBlocked(RuntimeError):
         self.not_checked = tuple(not_checked)
 
 
+class StepPaused(RuntimeError):
+    """The operator has to do something first. No receipt is written, so the same command
+    continues with this step."""
+
+
 @dataclass(frozen=True)
 class StepSpec:
     order: int
@@ -92,31 +97,37 @@ STEPS = (
     StepSpec(5, "probes_contention", 1200,
              "Race rows and barrier markers inside joblens.test.pub9_<campaign>_* only",
              "Run 6 two-session races x 3 rounds strictly one at a time; flag unlisted conflict names"),
-    StepSpec(6, "night_one", 1500,
+    StepSpec(6, "probes_unknown_outcome", 420,
+             "Pointer row inside joblens.test.pub9_<campaign>_* only",
+             "Interrupt a running pointer write, watch whether it lands, and prove it cannot undo a newer write"),
+    StepSpec(7, "night_one", 1800,
              "Snapshot S1 PUBLISHED in registry, pointer and version rows in objects, guard free",
-             "Run first complete nightly job with durable test publication"),
-    StepSpec(7, "night_two", 1500,
+             "Run first complete nightly job; read batched MERGE, Gold sweep and log evidence from its history"),
+    StepSpec(8, "failed_night", 1800,
+             "FAILED execution and publication record, one conflicting object; S1 remains live",
+             "Run a night whose publication meets a conflicting object and verify S1 stays live byte for byte"),
+    StepSpec(9, "cancelled_takeover", 2700,
+             "Cancelled night plus either a complete night that took it over or a safe refusal",
+             "Cancel a night in Silver and let another job run take it over"),
+    StepSpec(10, "night_two", 1800,
              "Snapshot S2 PUBLISHED, S1 SUPERSEDED, pointer moved to S2, guard free",
-             "Run second complete nightly job with durable test publication"),
-    StepSpec(8, "failed_night", 600,
-             "Failed execution record; S2 remains live and pointer unchanged",
-             "Run a controlled failing night and verify previous snapshot S2 remains live"),
-    StepSpec(9, "rollback", 300,
+             "Verify the second complete night. Uses the takeover night; repairs the cancelled run only if it was refused"),
+    StepSpec(11, "rollback", 300,
              "S1 PUBLISHED again, S2 SUPERSEDED, pointer restored byte-for-byte to S1",
              "Execute explicit rollback from S2 to S1"),
-    StepSpec(10, "revocation", 300,
+    StepSpec(12, "revocation", 300,
              "S1 REVOKED, pointer absent, S1 version rows deleted, purge obligation still pending",
              "Execute takedown revocation on S1 and verify purge_pending remains true"),
-    StepSpec(11, "cancelled_takeover", 900,
-             "Cancelled run record plus takeover execution result and termination evidence",
-             "Cancel an interrupted night and test takeover by another job run"),
-    StepSpec(12, "test_alert", 300,
-             "One controlled failed alert-test job run in joblens.test",
-             "Trigger one test alert failure path and confirm notification configuration"),
-    StepSpec(13, "status_checker", 120,
+    StepSpec(13, "integration_scripts", 3600,
+             "Rows of the synthetic mocksource suites in shared joblens.test tables",
+             "Run the five deferred Bronze and Silver integration scripts against the campaign commit"),
+    StepSpec(14, "test_alert", 120,
+             "Nothing (uses the failed night)",
+             "Confirm the notification configuration and that the alert of the failed night arrived"),
+    StepSpec(15, "status_checker", 120,
              "Nothing (local read-only check without compute)",
              "Run local tools/ops_status.py check and record sanitized status summary"),
-    StepSpec(14, "compare_phase_8", 120,
+    StepSpec(16, "compare_phase_8", 180,
              "Nothing (read-only comparison)",
              "Compare statement counts and timings against Phase 8 baseline and confirm 21 production targets unchanged"),
 )
@@ -136,11 +147,12 @@ class CampaignConfig:
 class CampaignReport:
     campaign_id: str
     commit: str
-    status: str  # "PASS" | "FAIL" | "BLOCKED"
+    status: str  # "PASS" | "FAIL" | "BLOCKED" | "PAUSED"
     executed_steps: tuple
     skipped_steps: tuple
     stopped_at: str | None
     receipt_paths: tuple
+    pause_reason: str | None = None
 
 
 def _utc_now():
@@ -253,6 +265,42 @@ def _write_receipt_exclusive(path: Path, payload: dict) -> None:
         raise CampaignRefused(f"Refusing to overwrite existing receipt: {path.name}") from exc
 
 
+def remember(config: CampaignConfig, commit: str, name: str, make: Callable[[], dict]) -> dict:
+    """The value of the first call, also after the process ended in the middle of a step.
+
+    A step that starts a job run or changes something stores what a repetition needs. Without
+    it a resumed step would start another run and judge the wrong state.
+    """
+    path = Path(config.receipts_dir) / f"{config.campaign_id}_state_{name}.json"
+    if not path.exists():
+        value = {"campaign_id": config.campaign_id, "commit": commit, "value": make()}
+        check_receipt_safe(value)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        draft = path.with_suffix(".draft")
+        draft.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n")
+        draft.replace(path)  # complete or absent, never cut off
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+        if (found["campaign_id"], found["commit"]) != (config.campaign_id, commit):
+            raise CampaignHalted(f"Stored state of another campaign or commit: {path.name}")
+        return found["value"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise CampaignHalted(f"Stored state unreadable: {path.name}") from exc
+
+
+def _safe_payload(payload: dict) -> dict:
+    """The payload, or, when a check refuses it, the same receipt as a failure without content.
+    A step that ran must leave a receipt, or a repetition would run it a second time."""
+    try:
+        check_receipt_safe(payload)
+        return payload
+    except CampaignRefused:
+        names = [name for name in payload["unlisted_conflicts"]
+                 if isinstance(name, str) and re.fullmatch(r"[A-Z0-9_.]{1,120}", name)]
+        return {**payload, "result": "FAIL", "error_code": "RECEIPT_REFUSED", "summary": {},
+                "unlisted_conflicts": names, "not_checked": [f"original result {payload['result']}"]}
+
+
 def _load_existing_prefix(config: CampaignConfig, commit: str) -> list[str]:
     """Return contiguous completed PASS step names; refuse gaps, commit drift, or prior failures."""
     completed = []
@@ -280,6 +328,15 @@ def _load_existing_prefix(config: CampaignConfig, commit: str) -> list[str]:
     return completed
 
 
+def read_summary(config: CampaignConfig, name: str) -> dict:
+    """Summary of an earlier step. State between steps, also of a resumed campaign, lives in receipts."""
+    spec = next(spec for spec in STEPS if spec.name == name)
+    data = json.loads(receipt_path(config.receipts_dir, config.campaign_id, spec).read_text(encoding="utf-8"))
+    if data.get("result") != "PASS" or data.get("campaign_id") != config.campaign_id:
+        raise CampaignHalted(f"No usable receipt of {name}")
+    return data["summary"]
+
+
 def _safe_error_code(exc: Exception) -> str:
     code = getattr(exc, "code", None)
     if isinstance(code, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", code):
@@ -294,8 +351,14 @@ def run_campaign(
     clock: Callable[[], datetime] = _utc_now,
     timer: Callable[[], float] = monotonic,
     steps: tuple[StepSpec, ...] = STEPS,
+    stop_after: str | None = None,
 ) -> CampaignReport:
-    """Execute ordered campaign steps, writing one immutable receipt per step."""
+    """Execute ordered campaign steps, writing one immutable receipt per step.
+
+    ``stop_after`` ends the session after a passed step, also when it passed in an earlier call.
+    A handler that waits for a job run reports ``elapsed_seconds`` of the run itself: the local
+    clock also counts the time in which this computer slept.
+    """
     commit, digests = validate_start(config)
     missing = [spec.name for spec in steps if spec.name not in handlers]
     if missing:
@@ -308,10 +371,10 @@ def run_campaign(
         completed = _load_existing_prefix(config, commit)
 
     executed, written_paths = [], []
-    stopped_at = None
+    stopped_at = pause_reason = None
     overall = "PASS"
 
-    for spec in steps:
+    for spec in () if stop_after in completed else steps:
         if spec.name in completed:
             continue
         rpath = receipt_path(config.receipts_dir, config.campaign_id, spec)
@@ -330,13 +393,16 @@ def run_campaign(
             summary = outcome.get("summary", {})
             unlisted_conflicts = list(outcome.get("unlisted_conflicts", ()))
             not_checked = list(outcome.get("not_checked", ()))
-            elapsed = max(0.0, timer() - t0)
+            elapsed = max(0.0, outcome.get("elapsed_seconds", timer() - t0))
             if unlisted_conflicts:
                 result = "BLOCKED"
                 error_code = "UNLISTED_DELTA_CONFLICT"
             elif elapsed > spec.max_duration_seconds:
                 result = "FAIL"
                 error_code = "STEP_TIMEOUT_EXCEEDED"
+        except StepPaused as exc:
+            overall, stopped_at, pause_reason = "PAUSED", spec.name, str(exc)
+            break
         except StepBlocked as exc:
             elapsed = max(0.0, timer() - t0)
             result = "BLOCKED"
@@ -368,6 +434,8 @@ def run_campaign(
             "not_checked": not_checked,
             "error_code": error_code,
         }
+        payload = _safe_payload(payload)
+        result = payload["result"]
         _write_receipt_exclusive(rpath, payload)
         executed.append(spec.name)
         written_paths.append(rpath)
@@ -375,6 +443,8 @@ def run_campaign(
         if result != "PASS":
             overall = result
             stopped_at = spec.name
+            break
+        if spec.name == stop_after:
             break
 
     return CampaignReport(
@@ -385,6 +455,7 @@ def run_campaign(
         skipped_steps=tuple(completed),
         stopped_at=stopped_at,
         receipt_paths=tuple(written_paths),
+        pause_reason=pause_reason,
     )
 
 

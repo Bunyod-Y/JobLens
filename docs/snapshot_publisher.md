@@ -326,6 +326,7 @@ What remains: a bounded window. Between the preflight check and the post-activat
 * `LocalPublisherGuard.provision()` creates the state once. The constructor never does, and a missing or invalid state file is `OwnershipLost`: recreating it on use would reset the generation while an earlier owner may still be running.
 * The guard is released when an operation returns and when it fails with a known outcome. That is safe because a repeated write cannot overwrite an artifact or a record, and the pointer moves only by compare-and-swap.
 * The guard is deliberately kept on `UnsettledWrite`: a pointer write or an artifact upload failed without a known outcome on storage that does not declare settled writes, so it may still land (a version file appearing after its takedown, a pointer appearing after a revocation). Nobody may act until that is resolved.
+* For the same reason it is kept on such storage when the process is interrupted from outside (`KeyboardInterrupt`, `SystemExit`, a cancelled task): the interruption can hit a write that continues without the publisher.
 * A hard kill leaves the guard owned. Every guarded operation, including `revoke()`, then fails with `PublisherBusy` until an operator releases it. `status()` is read-only and still works, also when the stored pointer is unreadable (it then reports `unreadable: true`). An unreadable pointer is damage from outside the protocol: `revoke()` and `enforce()` proceed past it, everything else stops until an operator removes it.
 
 Recovery after a hard kill or an `UnsettledWrite`:

@@ -1,4 +1,5 @@
 """Tests for the reproducible Phase 9 runtime campaign driver."""
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -67,23 +68,23 @@ class DriverCase(unittest.TestCase):
 
 
 class FullCampaignAndResume(DriverCase):
-    def test_all_fourteen_steps_pass_and_write_immutable_receipts(self):
+    def test_all_steps_pass_and_write_immutable_receipts(self):
         calls = []
         report = driver.run_campaign(
             self.config, self._ok_handlers(calls), clock=self.clock.now, timer=self.clock.monotonic
         )
         self.assertEqual(report.status, "PASS")
         self.assertEqual(report.commit, self.commit)
-        self.assertEqual(len(report.executed_steps), 14)
+        self.assertEqual(len(report.executed_steps), 16)
         self.assertEqual(report.skipped_steps, ())
         self.assertIsNone(report.stopped_at)
-        self.assertEqual(len(calls), 14)
+        self.assertEqual(len(calls), 16)
         for path in report.receipt_paths:
             data = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(data["campaign_id"], self.campaign_id)
             self.assertEqual(data["commit"], self.commit)
             self.assertEqual(data["result"], "PASS")
-            self.assertEqual(set(data["script_digests"]), set(probes.REVIEWED))
+            self.assertEqual(set(data["script_digests"]), {*probes.REVIEWED, *probes.OPTIONAL_REVIEWED})
             self.assertTrue(data["started_at_utc"].endswith("Z"))
             self.assertTrue(data["ended_at_utc"].endswith("Z"))
             self.assertGreater(data["max_duration_seconds"], 0)
@@ -150,7 +151,7 @@ class FullCampaignAndResume(DriverCase):
         )
         self.assertEqual(resumed.status, "PASS")
         self.assertEqual(resumed.skipped_steps, ("preflight", "apply_scripts", "probes_provision"))
-        self.assertEqual(len(second_calls), 11)
+        self.assertEqual(len(second_calls), 13)
         self.assertNotIn("preflight", second_calls)
         for p, old_text in snapshot_before.items():
             self.assertEqual(p.read_text(encoding="utf-8"), old_text)
@@ -241,9 +242,48 @@ class RefusedStartsAndPrivacy(DriverCase):
             {"description": "raw job text"},
         ):
             handlers = self._ok_handlers()
-            handlers["preflight"] = lambda spec, s=bad_summary: {"summary": s}
-            with self.subTest(bad_summary=bad_summary), self.assertRaises(driver.CampaignRefused):
-                driver.run_campaign(self.config, handlers, clock=self.clock.now, timer=self.clock.monotonic)
+            handlers["preflight"] = mock.Mock(return_value={"summary": bad_summary})
+            config = replace(self.config, receipts_dir=self.receipts / next(iter(bad_summary)))
+            with self.subTest(bad_summary=bad_summary):
+                with self.assertRaises(driver.CampaignRefused):
+                    driver.check_receipt_safe(bad_summary)
+                report = driver.run_campaign(config, handlers, clock=self.clock.now, timer=self.clock.monotonic)
+                self.assertEqual((report.status, report.stopped_at), ("FAIL", "preflight"))
+                text = report.receipt_paths[0].read_text(encoding="utf-8")
+                self.assertEqual((json.loads(text)["error_code"], json.loads(text)["summary"]), ("RECEIPT_REFUSED", {}))
+                self.assertNotIn(str(next(iter(bad_summary.values()))), text)
+                with self.assertRaises(driver.CampaignHalted):  # it is not run a second time
+                    driver.run_campaign(config, handlers, clock=self.clock.now, timer=self.clock.monotonic)
+                handlers["preflight"].assert_called_once()
+
+    def test_a_pause_writes_no_receipt_and_the_step_is_repeated(self):
+        handlers, ready = self._ok_handlers(), []
+
+        def step(spec):
+            if not ready:
+                raise driver.StepPaused("not yet")
+            return {"summary": {}}
+        handlers["apply_scripts"] = step
+        report = driver.run_campaign(self.config, handlers, clock=self.clock.now, timer=self.clock.monotonic)
+        self.assertEqual((report.status, report.stopped_at, report.executed_steps),
+                         ("PAUSED", "apply_scripts", ("preflight",)))
+        ready.append(True)
+        report = driver.run_campaign(self.config, handlers, clock=self.clock.now, timer=self.clock.monotonic)
+        self.assertEqual((report.status, report.skipped_steps), ("PASS", ("preflight",)))
+
+    def test_stored_state_is_made_once_and_belongs_to_one_commit(self):
+        make = mock.Mock(side_effect=[{"job_run": "5"}, {"job_run": "6"}])
+        for _ in range(2):
+            self.assertEqual(driver.remember(self.config, "a" * 40, "one_run", make), {"job_run": "5"})
+        make.assert_called_once()
+        with self.assertRaises(driver.CampaignHalted):
+            driver.remember(self.config, "b" * 40, "one_run", make)
+        path = next(self.receipts.glob("*_state_one_run.json"))
+        path.write_text(path.read_text()[:-9])
+        with self.assertRaises(driver.CampaignHalted):
+            driver.remember(self.config, "a" * 40, "one_run", make)
+        with self.assertRaises(driver.CampaignRefused):
+            driver.remember(self.config, "a" * 40, "bad", lambda: {"token": "x"})
 
     def test_exclusive_write_never_overwrites(self):
         path = self.receipts / "existing.json"

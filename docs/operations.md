@@ -1,8 +1,9 @@
 # Nightly monitoring and response
 
 Test environment only. The [Phase 8 closure](phase_8_closure.md) keeps the
-schedule paused. This package proposes monitoring. It does not install the
-tables, wire the job, configure alerts or authorize a repair.
+schedule paused. The closing task of the nightly job records the health of each
+night. That needs setup script 20, which is not applied yet. Nothing here
+configures alerts or authorizes a repair.
 
 ## Operator check without compute
 
@@ -90,21 +91,28 @@ for repair parameters and review procedures.
    registry state and ownership with the publication owner. Do not promote an
    unverified snapshot or bypass authorization. Follow [publisher recovery and revocation](snapshot_publisher.md#6-rollback-revocation-and-enforcement).
 
-## Package D integration and evidence
+## Integration and evidence
 
-After Driver-approved provisioning of [setup 20](../data_platform/setup/20_operational_health_test.sql),
-call the following in an all-outcomes task after closure. Use the original
-parsed execution even if opening failed. Keep a single writer.
+`close_night` in `data_platform/orchestration/stages.py` settles the night and
+then calls `evaluate` and `record`. It is the end of the closing task and not a
+task of its own: Databricks judges a job run by its last task, so a separate
+health task that succeeds would hide a failed night.
 
-```python
-from datetime import datetime, timezone
-from data_platform.monitoring.health import evaluate, record
-
-report = evaluate(spark, scope_id=execution.scope.scope_id,
-                  execution_id=execution.execution_id, job_run_id=execution.job_run_id,
-                  now=datetime.now(timezone.utc))
-record(spark, report)
-```
+* The failure of the night stays the reported failure. A health problem is
+  attached to it as a note.
+* That failure is printed before the health is recorded, and the health has at most
+  ten minutes of the 30 minutes of this task. A statement or volume that does not
+  answer therefore neither hides the failure nor prevents the retry of the task.
+* A replay of a complete night by another job run records nothing: the existing
+  report stays the one of the job run that owns the night. A refused second start
+  of a night records the known outcome under the owner's job run ID.
+* If only the health fails, the task fails with `HealthNotRecorded`. The night
+  itself stays `COMPLETE`.
+* After recording, the table row and `latest.json` are read back and compared.
+  The message and the task output name the parts that were found.
+* Monitoring reads after closure. It starts no recovery, releases no guard, and
+  no decision of the orchestrator reads a health report. H09 describes the
+  publisher guard and is not proof that a publisher ended.
 
 Use the existing job session. Findings are data. Propagate evaluation and
 recording failures and preserve the earlier task outcome. Evaluation issues at

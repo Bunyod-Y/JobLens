@@ -737,6 +737,28 @@ class KilledPublisher(unittest.TestCase):
             return real(text, args)
         return mock.patch.object(h.spark, "sql", sql)
 
+    def test_an_interruption_during_a_write_keeps_the_guard_and_is_counted(self):
+        for settled in (False, True):
+            h = DeltaHarness(self, support.make_gold(RUN_A), settled=settled)
+            real = h.spark.sql
+
+            def sql(text, args=None):
+                if text.startswith("INSERT") and "publication_registry" in text:
+                    raise KeyboardInterrupt()
+                return real(text, args)
+            with mock.patch.object(h.spark, "sql", sql), self.assertRaises(KeyboardInterrupt):
+                h.publisher.publish(RUN_A)
+            # Storage that never applies a write later may release, all other storage may not.
+            self.assertEqual(h.guard.inspect()["owner"] is None, settled)
+            self.assertEqual((h.local.open_writes, h.registry.open_writes, h.guard.open_writes), (0, 1, 0))
+
+    def test_only_writes_without_a_known_outcome_are_counted(self):
+        h = self.world(1)
+        self.assertEqual([part.open_writes for part in (h.local, h.registry, h.guard)], [0, 0, 0])
+        with self.assertRaises(ObjectExists):
+            h.local.create(next(iter(h.files()))[1:], b"{}", cache_control="x")
+        self.assertEqual(h.local.open_writes, 0)
+
     def test_every_statement_can_be_the_last_one(self):
         cases = 0
         for name, (live, operation) in self.OPERATIONS.items():

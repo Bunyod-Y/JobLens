@@ -137,14 +137,19 @@ class World:
         self.script, self.calls = {}, []
         self.ended, self.asked, self.ready = set(), [], True  # ended: proven job runs
         self.evidence = {}  # job run id -> Evidence that overrides ``ended``
-        self.publication = {"status": "PUBLISHED", "snapshot_id": "gold_x", "durable": False}
+        self.publication = {"status": "PUBLISHED", "snapshot_id": "gold_x", "durable": True}
+        self.holder, self.live, self.unhealthy = None, None, None  # guard holder, live Gold run, health failure
+        self.checkers, self.reported = [], []  # who asked for termination; health calls
         self.services = stages.Services(
             ingest=self._ingest, silver=self._silver, gold=self._gold,
-            gold_ready=lambda run_id: self.ready, rehearse=self._rehearse,
+            gold_ready=lambda run_id: self.ready, publish=self._publish,
+            publisher_holder=lambda: self.holder, published=lambda run_id, now: self.live == run_id,
+            health=self._health,
             termination=self._termination, adapter=adapter, clock=lambda: self.now)
 
-    def _termination(self, job_run_id):
+    def _termination(self, job_run_id, *, checker):
         self.asked.append(job_run_id)
+        self.checkers.append(checker)
         if job_run_id in self.evidence:
             return self.evidence[job_run_id]
         if job_run_id in self.ended:
@@ -198,9 +203,20 @@ class World:
     def _gold(self, run_id, **spec):
         self._service("gold", run_id, "gold", spec=spec)
 
-    def _rehearse(self, run_id):
+    def _publish(self, run_id):
         self.calls.append(("publish", run_id, None, {}))
+        if self.publication["status"] == "PUBLISHED":
+            self.live = run_id
         return dict(self.publication)
+
+    def row_status(self, execution):
+        row = self.store.find(execution.execution_id)
+        return row and row.status
+
+    def _health(self, execution, job_run_id):
+        self.reported.append((execution.execution_id, self.row_status(execution)))
+        if self.unhealthy:
+            raise self.unhealthy
 
     # ----- driving the job ------------------------------------------------------------
 
