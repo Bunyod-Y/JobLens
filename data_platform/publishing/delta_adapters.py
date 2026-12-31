@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import re
+import threading
 from typing import NamedTuple
 from uuid import uuid4
 
@@ -43,7 +44,7 @@ CONFLICTS = frozenset({"DELTA_CONCURRENT_WRITE", "DELTA_CONCURRENT_APPEND.ROW_LE
     for hint in ("", ".WITHOUT_HINT", ".WITH_PARTITION_HINT")})
 # The guard serializes publishers, so a repeated conflict means something else is wrong.
 ATTEMPTS = 3
-# Same names as the CHECK constraint of script 19. No other object can exist.
+# Accepts exactly the keys of the CHECK constraint of script 19. No other object can exist.
 _KEY = re.compile(r"data/(current|v/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/[a-z]{1,32})\.json", re.ASCII)
 
 
@@ -55,22 +56,50 @@ def _condition(exc):
     return condition if type(condition) is str else None
 
 
+class _Silence:
+    """Counts the protected contexts of all threads. The loggers belong to the whole process,
+    so the first context remembers their state and only the last one to end restores it."""
+
+    def __init__(self):
+        self._lock, self._active, self._before = threading.Lock(), 0, []
+
+    def begin(self):
+        with self._lock:
+            if self._active == 0:
+                self._before = [(logger, logger.disabled) for logger in self._loggers()]
+            for logger, _ in self._before:  # every time: other code may have enabled them since
+                logger.disabled = True
+            self._active += 1
+
+    def end(self):
+        with self._lock:
+            self._active -= 1
+            if self._active == 0:
+                for logger, disabled in self._before:
+                    logger.disabled = disabled
+                self._before = []
+
+    @staticmethod
+    def _loggers():
+        try:
+            from pyspark.logger import PySparkLogger  # must create them: it adds its own methods
+        except ImportError:
+            return []
+        return [PySparkLogger.getLogger(name) for name in ("SQLQueryContextLogger", "DataFrameQueryContextLogger")]
+
+
+_silence = _Silence()
+
+
 @contextmanager
 def _unlogged():
-    """PySpark logs a failed statement with its bound values, which can hold evidence references."""
-    try:
-        from pyspark.logger import PySparkLogger  # must create the loggers: it adds its own methods
-        loggers = [PySparkLogger.getLogger(name) for name in ("SQLQueryContextLogger", "DataFrameQueryContextLogger")]
-    except ImportError:
-        loggers = []
-    before = [logger.disabled for logger in loggers]
-    for logger in loggers:
-        logger.disabled = True
+    """PySpark logs a failed statement with its bound values, which can hold evidence references.
+    Safe to nest and to use from several threads at once."""
+    _silence.begin()
     try:
         yield
     finally:
-        for logger, disabled in zip(loggers, before):
-            logger.disabled = disabled
+        _silence.end()
 
 
 class _DeltaTable:

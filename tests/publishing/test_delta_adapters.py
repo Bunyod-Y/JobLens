@@ -2,8 +2,12 @@
 at every statement. A local stand-in runs the SQL; real Delta conflicts are not proven here."""
 from dataclasses import replace
 from datetime import timedelta
+import hashlib
+import logging.config
 import re
 import sqlite3
+import sys
+import threading
 import traceback
 import unittest
 from unittest import mock
@@ -27,6 +31,19 @@ from tests.publishing.test_storage_guard_registry import INVALID_IDS, UNSAFE_KEY
 KEY = "data/current.json"
 JOBS = "data/v/gold_one/jobs.json"
 A, B = (f"gold_{run.replace('-', '')}" for run in (RUN_A, RUN_B))
+
+
+def context_loggers(test):
+    """The two PySpark loggers, enabled for the test and put back afterwards."""
+    try:
+        from pyspark.logger import PySparkLogger
+    except ImportError:
+        test.skipTest("pyspark is not installed")
+    loggers = [PySparkLogger.getLogger(name) for name in ("SQLQueryContextLogger", "DataFrameQueryContextLogger")]
+    for logger in loggers:
+        test.addCleanup(setattr, logger, "disabled", logger.disabled)
+        logger.disabled = False
+    return loggers
 
 
 class Case(unittest.TestCase):
@@ -75,14 +92,30 @@ class SetupScript(Case):
                 with self.subTest(table=table, change=change), self.assertRaises(sqlite3.IntegrityError):
                     self.spark.run(f"UPDATE {table} SET {change}")
 
+    def stored(self, key):
+        """Whether the table itself accepts the key, without the adapter."""
+        try:
+            self.spark.run(f"INSERT INTO {OBJECTS} VALUES (:key, x'', 0, :sha, 'x', :token, 0, 0)", key=key,
+                           sha=hashlib.sha256(b"").hexdigest(), token="a" * 32)
+        except sqlite3.IntegrityError:
+            return False
+        self.spark.run(f"DELETE FROM {OBJECTS}")
+        return True
+
     def test_the_adapter_and_the_constraint_accept_the_same_keys(self):
-        pattern = re.search(r"object_key RLIKE '([^']+)'", SCRIPT.read_text(encoding="utf-8"))[1]
-        for key in (*(key for key in UNSAFE_KEYS if type(key) is str), KEY, JOBS, "data/v/a/manifest.json",
-                    "data/v/-a/jobs.json", "data/v/a/b/c.json",
-                    f"data/v/{'a' * 64}/jobs.json", f"data/v/{'a' * 65}/jobs.json", "data/v/a/jobs.json\n"):
-            with self.subTest(key=ascii(key)):
-                # A trailing line break passes "$" but not the adapter.
-                self.assertEqual(bool(da._KEY.fullmatch(key)), bool(re.search(pattern, key)) and "\n" not in key)
+        valid = (KEY, JOBS, "data/v/a/manifest.json", f"data/v/{'a' * 64}/jobs.json", "data/v/COM1/jobs.json")
+        breaks = ("\n", "\r", "\r\n", "\n\n", "\x0b", "\x0c", "\x85", "\u2028", "\u2029", " ", "\t")
+        invalid = [key for key in UNSAFE_KEYS if type(key) is str and key not in valid]
+        invalid += ["data/v/-a/jobs.json", "data/v/a/b/c.json", f"data/v/{'a' * 65}/jobs.json", "data/current.jso",
+                    "data/current.JSON", "data/currentxjson", "xdata/current.json"]
+        invalid += [f"{key}{end}" for key in (KEY, JOBS) for end in breaks]
+        invalid += [f"{end}{key}" for key in (KEY, JOBS) for end in breaks]
+        invalid += [f"{KEY}\n{KEY}", f"{KEY}\nx.json", "data/v/a\n/jobs.json"]
+        for expected, keys in ((True, valid), (False, invalid)):
+            for key in keys:
+                with self.subTest(key=ascii(key)):
+                    self.assertIs(da._KEY.fullmatch(key) is not None, expected)
+                    self.assertIs(self.stored(key), expected)
 
 
 class Opening(Case):
@@ -380,6 +413,161 @@ class LostAnswers(Case):
             handle.assert_not_called()
             logger.error("outside")
             handle.assert_called_once()  # only the adapter's own calls are silent
+
+    def test_overlapping_calls_of_several_threads_stay_silent_until_the_last_one_ends(self):
+        """Fixed order: first begins, second begins, first fails, second fails."""
+        loggers = context_loggers(self)
+        entered = [threading.Event(), threading.Event()]
+        leave = [threading.Event(), threading.Event()]
+        done, seen = [threading.Event(), threading.Event()], []
+
+        def call(number):
+            def sql(text, args=None):
+                entered[number].set()
+                assert leave[number].wait(20)
+                loggers[0].error("secret of %d", number)
+                raise DeltaError()
+            table = da.open_delta_control(FakeDelta(), self.clock).storage
+            with mock.patch.object(table._spark, "sql", sql):
+                try:
+                    table._write("UPDATE x")
+                except StorageError:
+                    pass
+            done[number].set()
+
+        with mock.patch.object(loggers[0], "handle", side_effect=lambda item: seen.append(item.getMessage())):
+            threads = [threading.Thread(target=call, args=(number,)) for number in (0, 1)]
+            try:
+                threads[0].start()
+                self.assertTrue(entered[0].wait(20))
+                threads[1].start()
+                self.assertTrue(entered[1].wait(20))
+                leave[0].set()
+                self.assertTrue(done[0].wait(20))
+                self.assertEqual([logger.disabled for logger in loggers], [True, True])  # the second still runs
+            finally:
+                for event in leave:
+                    event.set()
+                for thread in threads:
+                    if thread.ident:
+                        thread.join(20)
+            self.assertEqual(seen, [])
+            self.assertEqual([logger.disabled for logger in loggers], [False, False])
+            loggers[0].error("outside")
+            self.assertEqual(seen, ["outside"])
+
+    def test_silence_restores_each_original_state_after_nesting_and_failures(self):
+        loggers = context_loggers(self)
+        for original in ((False, False), (True, False), (False, True), (True, True)):
+            for failure in (None, ValueError, Killed):
+                with self.subTest(original=original, failure=failure):
+                    for logger, disabled in zip(loggers, original):
+                        logger.disabled = disabled
+                    try:
+                        with da._unlogged():
+                            try:
+                                with da._unlogged():
+                                    if failure:
+                                        raise failure()
+                            finally:
+                                self.assertEqual([logger.disabled for logger in loggers], [True, True])
+                            if failure:
+                                raise failure()
+                    except (ValueError, Killed):
+                        pass
+                    self.assertEqual(tuple(logger.disabled for logger in loggers), original)
+                    self.assertEqual(da._silence._active, 0)
+
+    def test_a_failure_while_silencing_changes_nothing_and_does_not_count(self):
+        loggers = context_loggers(self)
+        with mock.patch.object(da._Silence, "_loggers", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            with da._unlogged():
+                self.fail("not reached")
+        self.assertEqual((da._silence._active, [logger.disabled for logger in loggers]), (0, [False, False]))
+        with da._unlogged():
+            self.assertEqual([logger.disabled for logger in loggers], [True, True])
+        self.assertEqual([logger.disabled for logger in loggers], [False, False])
+
+    def slow_silence(self):
+        """A silence over one logger whose next change of ``disabled`` waits for ``go``."""
+        class Slow:
+            value, armed = False, False
+            waiting, go = threading.Event(), threading.Event()
+
+            @property
+            def disabled(self):
+                return self.value
+
+            @disabled.setter
+            def disabled(self, value):
+                if Slow.armed:
+                    Slow.armed = False
+                    Slow.waiting.set()
+                    assert Slow.go.wait(20)
+                self.value = value
+        logger, silence = Slow(), da._Silence()
+        silence._loggers = lambda: [logger]
+        return Slow, logger, silence
+
+    def overtake(self, slow, first, second):
+        """Start `second` while `first` is in the middle of its change. It has to wait."""
+        slow.armed, ended = True, threading.Event()
+        threads = [threading.Thread(target=first), threading.Thread(target=lambda: (second(), ended.set()))]
+        try:
+            threads[0].start()
+            self.assertTrue(slow.waiting.wait(20))
+            threads[1].start()
+            self.assertFalse(ended.wait(0.3), "a second thread got into the critical section")
+        finally:
+            slow.go.set()
+            for thread in threads:
+                if thread.ident:
+                    thread.join(20)
+        self.assertTrue(ended.is_set())
+
+    def test_a_beginning_context_is_never_overtaken(self):
+        slow, logger, silence = self.slow_silence()
+        self.overtake(slow, silence.begin, silence.begin)
+        self.assertEqual((logger.disabled, silence._active), (True, 2))
+        silence.end()
+        self.assertTrue(logger.disabled)
+        silence.end()
+        self.assertEqual((logger.disabled, silence._active), (False, 0))
+
+    def test_a_restoring_context_never_enables_a_logger_for_a_new_one(self):
+        slow, logger, silence = self.slow_silence()
+        silence.begin()
+        self.overtake(slow, silence.end, silence.begin)
+        self.assertEqual((logger.disabled, silence._active), (True, 1))
+        silence.end()
+        self.assertEqual((logger.disabled, silence._active), (False, 0))
+
+    def test_loggers_enabled_by_other_code_are_silenced_by_the_next_context(self):
+        loggers = context_loggers(self)
+        with da._unlogged():
+            logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+            self.assertEqual([logger.disabled for logger in loggers], [False, False])
+            with da._unlogged():
+                self.assertEqual([logger.disabled for logger in loggers], [True, True])
+        self.assertEqual([logger.disabled for logger in loggers], [False, False])
+
+    def test_many_threads_always_end_with_the_original_state(self):
+        loggers, loud = context_loggers(self), []
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        sys.setswitchinterval(1e-6)  # switch threads inside the critical sections too
+
+        def work(index):
+            for _ in range(200):
+                try:
+                    with da._unlogged():
+                        loud.extend(1 for logger in loggers if not logger.disabled)
+                        if index % 2:
+                            raise ValueError()
+                except ValueError:
+                    pass
+        race(8, work)
+        self.assertEqual((loud, da._silence._active), ([], 0))
+        self.assertEqual([logger.disabled for logger in loggers], [False, False])
 
     def test_a_denied_live_snapshot_is_withdrawn_although_the_registry_cannot_be_listed(self):
         h = DeltaHarness(self, support.make_gold(RUN_A), support.make_gold(RUN_B), settled=False)

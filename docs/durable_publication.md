@@ -24,7 +24,7 @@ The row `data/current.json` is the live pointer. Replacing it is the only step t
 * The storage declares `settled_writes=False`. After an unknown pointer or file write the publisher looks for itself, and keeps its guard if it cannot tell. An operator then follows section 7 of [snapshot_publisher.md](snapshot_publisher.md).
 * A registry write that lands late can only take effect if its revision is still current, so it never overwrites a newer decision.
 * The guard resolves a lost answer by reading. If an acquisition lands after its failure was reported, the guard stays owned until an operator releases it.
-* Error messages name the table and the Delta condition only. The driver's own message, and PySpark's log entry for a failed statement, can quote parameters and are suppressed.
+* Error messages name the table and the Delta condition only. The driver's own message, and PySpark's log entry for a failed statement, can quote parameters and are suppressed. PySpark's two query-context loggers belong to the whole process: they stay silent while any thread runs a statement of these adapters, and get their original state back when the last one ends.
 
 ## Conflict classification
 
@@ -81,6 +81,7 @@ Monitoring may read, never write:
 Nothing of this is proven yet. Each point needs the approved runtime campaign on Databricks:
 
 1. Setup script 19 applies: three `Serializable` tables, five constraints, one guard row.
+   The object-key constraint must accept `data/current.json` and `data/v/<id>/jobs.json` and reject both with a line break at the end: `\n`, `\r`, `\r\n`, U+0085, U+2028, U+2029. Under Java's rules, which Spark follows for `RLIKE`, `$` alone accepts all six. The added `LIKE '%.json'` closes that. Local Spark and local Delta confirm it. The Databricks engine, including Photon, is not checked. The rule assumes the default collation of `object_key`, `UTF8_BINARY`.
 2. Every statement of the three adapters works through Spark Connect, including named parameters, `BINARY` content and a file of 2,000,000 bytes.
 3. Two independent sessions race for a new object, the pointer, a delete against a replace, a registry record, a registry revision and the guard. One winner each.
 4. **The conflict names Databricks returns** for each of these races, and that `getCondition()` offers them. An unlisted name must be reported, not added on the spot.

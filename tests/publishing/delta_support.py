@@ -35,6 +35,13 @@ class DeltaError(Exception):
         return self.condition
 
 
+def rlike(pattern, value):
+    """RLIKE under Java's rules: "$" also matches before one final line terminator of any kind."""
+    if pattern.endswith("$"):
+        pattern = pattern[:-1] + "(?=(?:\r\n|[\n\r\x85\u2028\u2029])?\\Z)"
+    return value is not None and re.search(pattern, value) is not None
+
+
 class FakeDelta(FakeSpark):
     """Only the tables of script 19. ``plan`` maps the number of a write to a fault:
     "conflict" refuses it, "before" loses it, "after" applies it and loses the answer."""
@@ -47,8 +54,7 @@ class FakeDelta(FakeSpark):
             self.db.create_function(name, 1, lambda value: value)
         self.db.create_function("unbase64", 1, b64decode)
         self.db.create_function("sha2", 2, lambda data, bits: sha256(data).hexdigest())
-        self.db.create_function("regexp", 2, lambda pattern, value: value is not None and
-                                re.search(pattern, value) is not None)
+        self.db.create_function("regexp", 2, rlike)
         self.tables, self.statements, self.before = {}, [], None
         self.isolation = {}
         self.plan, self.count = {}, 0
