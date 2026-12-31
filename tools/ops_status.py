@@ -1,0 +1,148 @@
+"""Read nightly Jobs and Files metadata only. No compute dependencies."""
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+from itertools import islice
+import json
+from pathlib import Path
+import sys
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from data_platform.monitoring import (FRESH_HOURS, LATEST, STALE_HOURS, VERSION,
+                                      expiry_status, utc, worst)
+
+JOB = "joblens-nightly-snapshot"
+MAX_BYTES = 65536
+RESULTS = {"SUCCESS", "FAILED", "TIMEDOUT", "CANCELED", "SUCCESS_WITH_FAILURES",
+           "UPSTREAM_FAILED", "UPSTREAM_CANCELED", "EXCLUDED", "DISABLED", "MAXIMUM_CONCURRENT_RUNS_REACHED"}
+
+
+def value(field):
+    return getattr(field, "value", field)
+
+
+def age(now, run):
+    if type(run.start_time) is not int or run.start_time <= 0:
+        raise ValueError
+    elapsed = now.timestamp() - run.start_time / 1000
+    if elapsed < 0:
+        raise ValueError
+    return elapsed / 3600
+
+
+def job_checks(jobs, now, expect_paused, add):
+    matches = list(islice(jobs.list(name=JOB), 2))
+    if len(matches) != 1 or not matches[0].job_id:
+        add("UNKNOWN", "job missing or ambiguous")
+        return
+    job_id = matches[0].job_id
+    settings = jobs.get(job_id=job_id).settings
+    pause = value(getattr(getattr(settings, "schedule", None), "pause_status", None))
+    active = pause == "UNPAUSED"
+    if pause not in ("PAUSED", "UNPAUSED"):
+        add("UNKNOWN", "schedule unavailable")
+    elif active == expect_paused:
+        add("CRITICAL", "unexpected schedule " + pause)
+    else:
+        add("OK", "schedule " + pause)
+    alerts = getattr(getattr(settings, "email_notifications", None), "on_failure", None)
+    if not alerts or not any(isinstance(a, str) and a.strip() for a in alerts):
+        add("WARN", "no failure alert address")
+
+    latest = next(iter(jobs.list_runs(job_id=job_id, limit=1)), None)
+    if latest is None:
+        add("CRITICAL" if active else "UNKNOWN", "no runs")
+        return
+    if active and age(now, latest) > FRESH_HOURS:
+        add("CRITICAL", "no recent start")
+    # A queued run can hide both an older active run and the last completed result.
+    for run in jobs.list_runs(job_id=job_id, active_only=True):
+        if age(now, run) > STALE_HOURS:
+            add("CRITICAL", "active over limit")
+            break
+    last = next(iter(jobs.list_runs(job_id=job_id, completed_only=True, limit=1)), None)
+    result = value(getattr(getattr(last, "state", None), "result_state", None))
+    if result is None:
+        details = getattr(getattr(last, "status", None), "termination_details", None)
+        result = value(getattr(details, "code", None))
+    if result not in RESULTS:
+        add("UNKNOWN", "last result unavailable")
+    else:
+        add("OK" if result == "SUCCESS" else "CRITICAL", "last " + result)
+
+
+def health_checks(files, now, add):
+    with closing(files.download(LATEST).contents) as stream:
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError
+    report = json.loads(raw)
+    checks = {c["id"]: c for c in report["checks"]}
+    if (report["schema_version"] != VERSION or len(report["checks"]) != 10
+            or set(checks) != {f"H{i:02}" for i in range(1, 11)}
+            or report["status"] != worst(c["status"] for c in checks.values())):
+        raise ValueError
+    elapsed = (now - utc(report["evaluated_at"])).total_seconds() / 3600
+    if elapsed < 0:
+        raise ValueError
+    findings = ", ".join(f"{key} {row['status']}" for key, row in checks.items()
+                         if row["status"] != "OK")
+    add(report["status"], f"health {elapsed:.1f}h old" + (f" ({findings})" if findings else ""))
+    if elapsed > FRESH_HOURS:
+        add("WARN", "stale health")
+    snapshot = checks["H08"]
+    if snapshot["status"] == "UNKNOWN":
+        add("UNKNOWN", "snapshot unavailable")
+    elif snapshot["observed"]["live"] is False:
+        add("CRITICAL", "no live snapshot")
+    elif snapshot["observed"]["live"] is True:
+        remaining = (utc(snapshot["observed"]["expires_at"]) - now).total_seconds() / 3600
+        message = (f"snapshot expired {-remaining:.1f}h ago" if remaining <= 0
+                   else f"snapshot expires in {remaining:.1f}h")
+        add(expiry_status(remaining), message)
+    else:
+        add("UNKNOWN", "snapshot evidence invalid")
+
+
+def inspect_status(client, now, expect_paused=False):
+    findings = []
+
+    def add(level, message):
+        findings.append((level, message))
+
+    try:
+        job_checks(client.jobs, now, expect_paused, add)
+    except Exception:
+        add("UNKNOWN", "Jobs unavailable")
+    try:
+        health_checks(client.files, now, add)
+    except Exception:
+        add("UNKNOWN", "health file missing or unreadable")
+    level = worst(k for k, _ in findings)
+    return level, "; ".join(f"{k} {text}" for k, text in findings)
+
+
+def main(argv=None, factory=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", required=True)
+    parser.add_argument("--expect-paused", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.profile.strip():
+        parser.error("a named profile is required")
+    try:
+        if factory is None:
+            from databricks.sdk import WorkspaceClient
+            factory = WorkspaceClient
+        client = factory(profile=args.profile)
+    except Exception:
+        print("UNKNOWN client unavailable")
+        return 1
+    level, text = inspect_status(client, datetime.now(timezone.utc), args.expect_paused)
+    print(level, "-", text)
+    return {"OK": 0, "WARN": 1, "UNKNOWN": 1, "CRITICAL": 2}[level]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
