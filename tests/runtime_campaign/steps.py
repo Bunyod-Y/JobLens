@@ -39,6 +39,7 @@ PHASE_8_STATEMENTS = 863
 SCRIPTS = {"tests/bronze/test_bronze_ingestion.py": 35, "tests/bronze/test_bronze_recovery.py": 2,
            "tests/silver/test_silver_transformations.py": 24, "tests/silver/test_silver_history.py": 9,
            "tests/silver/test_silver_recovery.py": 7}
+NOT_REPEATABLE = ("probes_provision", "probes_compatibility", "probes_contention")
 COUNTS_ALL_NEW_ROWS = "tests/silver/test_silver_transformations.py"
 # The 21 production targets of the Phase 8 baseline.
 PRODUCTION = tuple(f"joblens.{name}" for name in (
@@ -93,7 +94,17 @@ class Steps:
     def _step(self, name):
         def run(_):
             self.waited = []  # job runs that this step waited for
-            outcome = getattr(self, name)()
+            try:
+                outcome = getattr(self, name)()
+            except StepPaused:
+                raise
+            except Exception as failure:
+                # A verdict needs an answer. Steps 3 to 5 cannot be repeated, so they fail anyway.
+                judged = isinstance(failure, StepBlocked) and failure.code != "INTEGRATION_SCRIPT_FAILED"
+                if name in NOT_REPEATABLE or judged or self.platform.reachable():
+                    raise
+                raise StepPaused(f"the Spark session was lost ({type(failure).__name__}); check the connection and the "
+                                 "quota, then repeat the command") from failure
             summary, missing = outcome if isinstance(outcome, tuple) else (outcome, [])
             found = {"summary": summary, "not_checked": missing}
             if self.waited:

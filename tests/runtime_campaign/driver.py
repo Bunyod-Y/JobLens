@@ -119,7 +119,7 @@ STEPS = (
     StepSpec(12, "revocation", 300,
              "S1 REVOKED, pointer absent, S1 version rows deleted, purge obligation still pending",
              "Execute takedown revocation on S1 and verify purge_pending remains true"),
-    StepSpec(13, "integration_scripts", 10800,  # about 100 minutes expected, see the manifest
+    StepSpec(13, "integration_scripts", 18000,  # 120 to 165 minutes expected, see the manifest
              "Rows of the synthetic mocksource suites in shared joblens.test tables",
              "Run the five deferred Bronze and Silver integration scripts against the campaign commit"),
     StepSpec(14, "test_alert", 120,

@@ -77,6 +77,10 @@ class LocalPlatform:
         return self.world.spark
 
     second = spark
+    answers = True
+
+    def reachable(self):
+        return self.answers
 
     def now(self):
         return self.world.now
