@@ -64,6 +64,7 @@ result = probes.contend(spark, armed, "A", "<session A>")  # session A; "B" in s
 print(probes.judge(spark, armed, [result_a, result_b]))    # once, after both ended
 ```
 
+* Finish one race before the next: arm it, run it, judge it, then arm another. A `save` race inserts a row when it is armed, and that row can take the target of a `create` or `sequence` race that was armed earlier. Both sessions then stop with "pre-armed by another probe". Arm that race again. This is not a lost race.
 * The barrier releases both sessions right before their first write and waits up to 180 seconds.
 * A loser reports `StateConflict` or an exact Delta conflict condition. Record which one. Any other exception is an outage, not a lost race: stop.
 * Two winners, no winner or a second effect is a **critical** result: stop.

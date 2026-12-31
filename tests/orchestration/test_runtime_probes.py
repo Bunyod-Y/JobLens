@@ -116,6 +116,17 @@ class Contention(ProbeCase):
         with mock.patch.object(probes, "_barrier", side_effect=TimeoutError("network")), self.assertRaises(TimeoutError):
             probes.contend(self.spark, armed, "A", "session-A")
 
+    def test_a_race_whose_target_was_taken_by_a_later_arm_is_refused(self):
+        for kind in ("create", "sequence"):
+            with self.subTest(kind=kind):
+                armed = probes.arm(self.spark, self.campaign, kind)
+                probes.arm(self.spark, self.campaign, "save")  # its row takes the armed sequence
+                self.spark.statements.clear()
+                for worker in "AB":
+                    with self.assertRaisesRegex(ValueError, "pre-armed"):
+                        probes.contend(self.spark, armed, worker, f"session-{worker}")
+                self.assertEqual(self.spark.writes(), [])  # refused before the barrier and the write
+
     def test_one_session_alone_never_wins(self):
         armed = probes.arm(self.spark, self.campaign, "acquire")
         with mock.patch.object(probes, "WAIT_SECONDS", 0.05), self.assertRaises(RuntimeError):

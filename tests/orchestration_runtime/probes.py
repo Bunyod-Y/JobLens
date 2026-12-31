@@ -242,6 +242,9 @@ def contend(spark, armed, worker, execution):
     require(worker in ("A", "B") and isinstance(execution, str) and execution.strip(), "Worker and execution required")
     store = ProbeStore(spark, armed["campaign"], gate=lambda: _barrier(spark, armed, worker))
     kind, offset = armed["kind"], 0 if worker == "A" else 1
+    if kind in ("create", "sequence"):
+        require(not store._rows("admission_sequence = :sequence", sequence=armed["sequence"]),
+                "Create-race target was pre-armed by another probe")
     try:
         if kind == "acquire":
             seen = store.guard()

@@ -10,7 +10,7 @@
 | Tree | `f8b789aa43c41f10bc31f7e0155854db8697bdde` |
 | Baseline | `f037d3570650ddbb51bf2ccfc1c703e9a0f88c0f` |
 
-The only changes after the accepted commit are this record and the wording of the bundle decision in [orchestration.md](orchestration.md).
+The only changes after the accepted commit are this record, the wording of the bundle decision in [orchestration.md](orchestration.md), and the corrected runtime harness with its test and manifest rule. The application code is unchanged.
 
 ## Scope
 
@@ -70,14 +70,14 @@ Corrected contention campaign `1dfd087259d74cbea507554f1ea5acf7`:
 | 11 | `_gold_guard_35_released.json` | `3642710a0c91508100c3f4ebf05afdf84ee3d8244eb029bfeebd1d1f3d49c228` |
 | 12 | `_phase8_final_completion.json` | `f57f397727a50b4ca9624c1f1c9f3f2f937bdd076ac389864d478ebd30a65c8e` |
 
-## Reproducibility gap: the runtime harness
+## Correction of the runtime harness
 
-**The corrected harness exists only in the Databricks checkout and the local recovery archive. This repository still has the version that led to the blocked campaign.** The application code is not affected: all 82 deployed files match the accepted commit.
+The accepted commit has the version of the harness that led to the blocked campaign. The corrected version was made in the Databricks checkout and added to this repository afterwards, byte for byte. The application code was not affected: all 82 deployed files match the accepted commit.
 
 | `tests/orchestration_runtime/probes.py` | SHA-256 |
 | --- | --- |
-| This repository | `704ce4a272f5f048e562546d6fd472984ece4f0493ac33fd447a74dcf63b6344` |
-| Corrected, named in receipt 10 | `587174184e0c04223ed7a28cd5d39c249b4df17b6ea7dda6f3394a6145909d79` |
+| Accepted commit | `704ce4a272f5f048e562546d6fd472984ece4f0493ac33fd447a74dcf63b6344` |
+| Corrected, named in receipt 10, now in this repository | `587174184e0c04223ed7a28cd5d39c249b4df17b6ea7dda6f3394a6145909d79` |
 
 The whole difference, in `contend`:
 
@@ -90,8 +90,8 @@ The whole difference, in `contend`:
 ```
 
 * **Likely cause.** Arming a `save` race inserts a row. If that happens after a `create` race was armed and before it runs, the row takes the target of the `create` race and both sessions lose correctly. The local stand-in reproduces this result, including the execution ID in receipt 4. The receipt does not record the order of arming, so this is an explanation and not proof.
-* **To close it.** Add the three lines, a regression test, and the rule "arm one race, run it, judge it, then arm the next" to the manifest. This needs its own approval and does not change the application.
-* **Not kept as files.** The code that drove the campaigns and wrote the receipts, released the Gold guard and started the fresh Gold run was not found in the workspace folders or in this repository. The receipts record the results, not those steps.
+* **Added with it.** A regression test that fails on the earlier version, and the rule to finish one race before arming the next in [phase_8_runtime_manifest.md](phase_8_runtime_manifest.md). The local orchestration suite has 153 tests with it. No campaign was repeated.
+* **Remaining gap.** The code that drove the campaigns and wrote the receipts, released the Gold guard and started the fresh Gold run was not found in the workspace folders or in this repository. The receipts record the results, not those steps.
 
 ## Limitations
 
@@ -109,9 +109,8 @@ The whole difference, in `contend`:
 2. **An alert address.** The deployed job has none, so a failed night would notify nobody. Set it in the local variable overrides and deploy again.
 3. **An operator** who can follow the runbook for a held guard, an interrupted night and a refused takeover.
 4. **A decision on takeover:** show one successful automatic takeover by another job run, or accept that an operator settles every interrupted night.
-5. **The runtime harness** in this repository, as described above, before the probes are used again.
-6. **Quota** checked for one night per day, including one repair.
-7. **Separate Driver approval for stage 8D.** Enable the schedule in the bundle, not in the workspace: both the job file and the `test` target set it to PAUSED, and the next deployment would pause it again.
+5. **Quota** checked for one night per day, including one repair.
+6. **Separate Driver approval for stage 8D.** Enable the schedule in the bundle, not in the workspace: both the job file and the `test` target set it to PAUSED, and the next deployment would pause it again.
 
 Public publication also needs everything listed in [phase_7_closure.md](phase_7_closure.md).
 
