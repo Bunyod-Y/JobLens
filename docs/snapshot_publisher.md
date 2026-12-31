@@ -370,6 +370,8 @@ Passing the local tests shows that the protocol is correct given these primitive
 
 ## 9. Proposed Delta DDL
 
+**Replaced in Phase 9** by setup script 19 and `delta_adapters.py`, see [durable_publication.md](durable_publication.md). The original proposal is kept for reference.
+
 **PROPOSED - NOT APPLIED - do not run.** Nothing below exists in any catalog. Both tables need approval, exclusive provisioning and two-session conflict tests against real Delta before any adapter relies on them.
 
 A publication registry. `metadata.snapshot_registry` cannot be reused: its single `permission_version INT` cannot hold three independent grants per source with identities, evidence and a digest per phase, and Gold readiness requires that row to stay `BUILDING` with null `validated_at` and `published_at`. JSON columns keep one record in one row, so an update is one conditional write on `revision`.
