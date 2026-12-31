@@ -153,9 +153,9 @@ store.record_termination(
 
 There is one deployment mechanism, a Databricks bundle with synced source files, and one target, `test`. There is deliberately no production target. `mode: development` is not used: it allows concurrent runs by default.
 
-**Bundle or Jobs API JSON.** Both end in the same Jobs API, and the job itself would be identical. The Phase 8 briefs refer to an approved Jobs API JSON approach. This repository contains no record of that decision, so it is stated here for the Driver to confirm or overrule.
+**The bundle is the only deployment definition** (Driver decision, 2026-12-30). A Jobs API JSON definition was considered and not adopted. Both end in the same Jobs API, and the job itself would be identical. The reasons:
 
-| | Bundle (used) | Jobs API JSON |
+| | Bundle (used) | Jobs API JSON (not used) |
 | --- | --- | --- |
 | Source files | Synced with the job in one step | A separate upload that can get out of step |
 | Job identity | Deployment state: a second deploy updates the job | Someone has to keep the job id. A second create makes a second job |
@@ -163,7 +163,7 @@ There is one deployment mechanism, a Databricks bundle with synced source files,
 | Check before deployment | Schema and `bundle validate` | None until the API answers |
 | Cost | One tool, already installed | None |
 
-A second job is the overlap that `max_concurrent_runs` cannot prevent, so the job identity matters most. No JSON definition is kept next to the bundle: two descriptions of one job would drift apart. If the Driver prefers JSON, it replaces the bundle.
+A second job is the overlap that `max_concurrent_runs` cannot prevent, so the job identity matters most. No JSON definition is kept next to the bundle: two descriptions of one job would drift apart.
 
 A wheel was rejected, because the publisher finds its contract schema by repository path.
 
