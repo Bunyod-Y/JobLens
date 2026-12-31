@@ -1,0 +1,30 @@
+# JobLens bundle. One target, test-only. There is deliberately no production target:
+# Gold and the publisher run only with ENVIRONMENT="test" and every safety switch off.
+#
+# This repository is public. The workspace comes from the CLI profile and alert
+# addresses from .databricks/bundle/test/variable-overrides.json (not committed).
+bundle:
+  name: joblens
+  databricks_cli_version: ">= 1.0.0"
+
+include:
+  - resources/*.job.yml
+
+# Only what the job reads. The publisher finds its schema at <root>/contracts.
+sync:
+  paths:
+    - data_platform
+    - contracts
+
+variables:
+  alert_emails:
+    description: Addresses alerted when a run fails or is skipped. Set locally, never commit.
+    type: complex
+    default: []
+
+targets:
+  # No "mode: development": it would allow concurrent runs of the job by default.
+  test:
+    default: true
+    presets:
+      trigger_pause_status: PAUSED
