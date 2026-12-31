@@ -1,6 +1,6 @@
 # Phase 9 runtime manifest: durable publication campaign
 
-**Prepared, not executed.** For Driver-approved Databricks sessions. This manifest replaces the ad-hoc notebooks of Phase 8: `tests/runtime_campaign/run.py` runs all steps from Git and writes one immutable JSON receipt per step.
+**Started once, not completed.** Campaign `c5228f222b6448bf8d293c1fbf90295b` passed steps 1 to 4 on 2026-12-31 and failed at step 5, because the client dropped the name of a write conflict. It cannot be continued. Its tables and an unjudged race remain in `joblens.test`. For Driver-approved Databricks sessions. This manifest replaces the ad-hoc notebooks of Phase 8: `tests/runtime_campaign/run.py` runs all steps from Git and writes one immutable JSON receipt per step.
 
 The order was changed in Phase 9 package D to save compute. All 14 original steps are kept. Two were added: `probes_unknown_outcome` and `integration_scripts`.
 
@@ -19,6 +19,7 @@ The order was changed in Phase 9 package D to save compute. All 14 original step
 * **Only code of the campaign checkout.** Preflight and the integration scripts check that the files are the campaign commit and that every loaded module of `data_platform`, `tests` and `tools` comes from this checkout. While a script runs, an import from anywhere else is refused before its code runs (`CHECKOUT_MISMATCH`). A script that is started directly also refuses modules that were loaded before it from elsewhere. Older checkouts elsewhere are left alone.
 * **The alert address must not be blank.** Preflight and `tools/ops_status.py` use the same check, and a list with one blank entry is refused. Only the number of addresses is read into the campaign, never an address.
 * **No secrets in receipts.** Receipts exclude evidence references, tokens, email addresses, URLs, raw driver errors, and posting content.
+* **A failed step names the exception class and the place in the code** (`failure`), never the message.
 * **Do not edit `delta_adapters.CONFLICTS` during a campaign.** Any unlisted Delta conflict condition is a `BLOCKED` finding and stops the session.
 * Nothing is dropped after the campaign without separate Driver approval.
 
@@ -124,7 +125,7 @@ verdict = probes.judge(spark, armed, [out_a, out_b])          # records __JUDGED
 
 ## What only Databricks can prove
 
-1. Exact Delta conflict condition names returned via `getCondition()` on Databricks Serverless for all 6 race kinds.
+1. Exact Delta conflicts for all 6 race kinds. If the client delivers only an exception class, the receipt records the class and, for information, the name quoted at the start of the message.
 2. Whether Spark Connect supports named parameters, `BINARY` round-trip, and `2,000,000`-byte payloads cleanly in this workspace.
 3. Whether a dropped Spark Connect statement can still land after client error (`settled_writes=False`).
 4. Whether PySpark writes zero bound statement parameters to the Databricks job log under `_unlogged()` (including concurrent threads).

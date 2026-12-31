@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from data_platform.config import settings
+from data_platform.publishing.errors import StorageError, UnsettledWrite
 from data_platform.shared import metadata_reader
 from tests.publishing_runtime import probes
 from tests.runtime_campaign import driver
@@ -255,6 +256,33 @@ class RefusedStartsAndPrivacy(DriverCase):
                 with self.assertRaises(driver.CampaignHalted):  # it is not run a second time
                     driver.run_campaign(config, handlers, clock=self.clock.now, timer=self.clock.monotonic)
                 handlers["preflight"].assert_called_once()
+
+    def test_a_failed_receipt_names_class_and_place_but_no_message(self):
+        def direct(spec):
+            probes.require(False, "private@example.com is wrong")
+
+        def wrapped(spec):
+            cause = StorageError("secret")
+            cause.detail = "delta.connect.exceptions.ConcurrentAppendException"
+            failure = UnsettledWrite("secret")
+            failure.summary = {"races": 4}
+            raise failure from cause
+
+        def strange(spec):
+            failure = RuntimeError("secret")
+            failure.detail = "private@example.com"
+            raise failure
+        for step, kind, summary in ((direct, "builtins.ValueError", {}), (strange, "builtins.RuntimeError", {}),
+                                    (wrapped, "delta.connect.exceptions.ConcurrentAppendException", {"races": 4})):
+            config = replace(self.config, receipts_dir=self.receipts / step.__name__)
+            report = driver.run_campaign(config, {**self._ok_handlers(), "preflight": step},
+                                         clock=self.clock.now, timer=self.clock.monotonic)
+            text = report.receipt_paths[0].read_text(encoding="utf-8")
+            data = json.loads(text)
+            self.assertEqual((report.status, data["failure"]["type"], data["summary"]), ("FAIL", kind, summary))
+            self.assertRegex(data["failure"]["place"], r"^tests/runtime_campaign/test_driver\.py:\d+$")
+            self.assertNotIn("secret", text)
+            self.assertNotIn("private", text)
 
     def test_a_pause_writes_no_receipt_and_the_step_is_repeated(self):
         handlers, ready = self._ok_handlers(), []

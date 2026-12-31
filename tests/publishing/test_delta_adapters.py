@@ -314,8 +314,14 @@ class Conflicts(Case):
         self.assertEqual(self.spark.count, 1)  # a publisher never waits for the guard
 
     def test_only_exact_conflict_conditions_count(self):
-        self.assertEqual(len(da.CONFLICTS), 11)
+        self.assertEqual(len(da.CONFLICTS), 39)  # 3 kinds, their 11 + 12 + 12 documented hints, 1 write conflict
+        self.assertLessEqual({"DELTA_CONCURRENT_WRITE", "DELTA_CONCURRENT_APPEND", "DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES",
+                              "DELTA_CONCURRENT_DELETE_READ.ROW_LEVEL_CHANGES", "DELTA_CONCURRENT_DELETE_DELETE.WHOLE_TABLE_READ",
+                              "DELTA_CONCURRENT_DELETE_READ.EMPTY_READ_PREDICATES"}, da.CONFLICTS)
+        self.assertFalse([name for name in da.CONFLICTS if "TRANSACTION" in name or "METADATA_CHANGED" in name])
         for condition in ("DELTA_CONCURRENT", "DELTA_CONCURRENT_APPEND_X", "DELTA_CONCURRENT_APPEND.OTHER",
+                          "DELTA_CONCURRENT_APPEND.EMPTY_READ_PREDICATES", "DELTA_CONCURRENT_WRITE.WITHOUT_HINT",
+                          "DELTA_CONCURRENT_TRANSACTION", "DELTA_METADATA_CHANGED",
                           "delta_concurrent_append", "", None, 5):
             spark = mock.Mock()
             spark.sql.side_effect = type("E", (Exception,), {"getCondition": lambda self: condition})()
@@ -323,6 +329,62 @@ class Conflicts(Case):
             with self.subTest(condition=condition), self.assertRaises(StorageError):
                 self.storage._write("UPDATE")
 
+
+    def typed(self, name, condition=None, message="[DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES] secret parameter"):
+        """An exception as Databricks Connect builds it: the right class, but no condition name."""
+        try:
+            from delta import exceptions
+        except ImportError:
+            self.skipTest("the delta package is not installed")
+        error = type(name, (getattr(exceptions, name),), {"getCondition": lambda self: condition})
+        return error(message)
+
+    def test_a_typed_conflict_without_a_name_is_a_conflict(self):
+        for name in da.CONFLICT_TYPES:
+            with self.subTest(name=name):
+                self.setUp()
+                other = da.open_delta_control(self.spark, self.clock)
+                with self.lose_to(lambda: other.storage.create(JOBS, b"theirs", cache_control="x"), self.typed(name)), \
+                        self.assertRaises(ObjectExists):
+                    self.create()
+                with self.lose_to(lambda: other.guard.acquire("theirs"), self.typed(name)), self.assertRaises(PublisherBusy):
+                    self.guard.acquire("ours")
+                self.assertEqual((self.storage.open_writes, self.guard.open_writes), (0, 0))
+                self.assertEqual((self.storage.unresolved_writes(), self.guard.unresolved_writes()), ((), ()))
+                # Without a winner the write is repeated.
+                with self.lose_to(lambda: None, self.typed(name)):
+                    self.registry.create(record())
+
+    def test_other_typed_failures_and_a_name_that_contradicts_the_class_stay_unknown(self):
+        cases = [(name, None) for name in ("DeltaConcurrentModificationException", "MetadataChangedException",
+                                           "ProtocolChangedException", "ConcurrentTransactionException")]
+        cases += [("ConcurrentAppendException", name) for name in ("DELTA_NEW", "", "DELTA_CONCURRENT_APPEND.NEW")]
+        for name, condition in cases:
+            with self.subTest(name=name, condition=condition):
+                self.setUp()
+                with self.lose_to(lambda: None, self.typed(name, condition)), self.assertRaises(StorageError) as caught:
+                    self.create()
+                self.assertEqual(len(self.storage.unresolved_writes()), 1)
+                self.assertNotIn("secret", str(caught.exception) + caught.exception.detail)
+                self.assertIn(condition or name, caught.exception.detail)
+
+    def test_a_failure_carries_the_name_or_the_class_but_never_the_message(self):
+        for error, detail in ((DeltaError("INSUFFICIENT_PERMISSIONS"), "INSUFFICIENT_PERMISSIONS"),
+                              (DeltaError(), "tests.publishing.delta_support.DeltaError")):
+            for part in (self.storage, self.registry, self.guard):
+                part._spark = mock.Mock(**{"sql.side_effect": error})
+                for operation in (part._query, part._write):
+                    with self.assertRaises(Exception) as caught:
+                        operation("SELECT")
+                    self.assertEqual(caught.exception.detail, detail)
+
+    def test_without_the_delta_package_nothing_is_guessed(self):
+        error = self.typed("ConcurrentAppendException")
+        with mock.patch.dict(sys.modules, {"delta": None}):
+            self.assertIsNone(da._refusal(error))
+        with mock.patch.dict(sys.modules, {"delta": mock.Mock(exceptions=object())}):
+            self.assertIsNone(da._refusal(error))
+        self.assertIsNotNone(da._refusal(error))
 
     def test_a_conflict_named_only_in_the_message_stays_unknown(self):
         """Local PySpark raises a Java error like this one. The adapter never parses text."""

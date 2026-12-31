@@ -1,6 +1,6 @@
 # Durable test publication (Phase 9, package A)
 
-**Status: local implementation. Setup script 19 is not applied and nothing here has run on Databricks.** Test-only: synthetic source, private `joblens.test` tables, no public output. The nightly job definition in this repository publishes through these adapters, see section 5 of [orchestration.md](orchestration.md).
+**Status: partly checked on Databricks.** On 2026-12-31 campaign `c5228f222b6448bf8d293c1fbf90295b` applied setup script 19 and passed the compatibility checks of commit `6f0fbe0`. It stopped at the first race, see *Conflict classification*. No publication has run there. Test-only: synthetic source, private `joblens.test` tables, no public output. The nightly job definition in this repository publishes through these adapters, see section 5 of [orchestration.md](orchestration.md).
 
 `data_platform/publishing/delta_adapters.py` implements the three stores of the snapshot publisher on Delta tables. The protocol in [snapshot_publisher.md](snapshot_publisher.md) is unchanged. Two rules about its guard were added in package D and its corrections:
 
@@ -44,15 +44,25 @@ The row `data/current.json` is the live pointer. Replacing it is the only step t
 
 ## Conflict classification
 
-A failed write counts as a conflict only when the exception has a method `getCondition()` that returns one of the 11 names in `delta_adapters.CONFLICTS`. The comparison is exact. Message text is never parsed.
+A failed write counts as a conflict in two cases only:
+
+1. `getCondition()` returns one of the 39 names in `delta_adapters.CONFLICTS`. The comparison is exact.
+2. `getCondition()` returns nothing, and the exception is one of four classes of the `delta` package: `ConcurrentWriteException`, `ConcurrentAppendException`, `ConcurrentDeleteReadException`, `ConcurrentDeleteDeleteException`. Metadata, protocol and transaction conflicts and their common base class stay unknown.
+
+An exception that has a name is judged by the name alone. Message text never decides anything.
+
+**Why the second case exists.** Databricks Connect 17.3.18 builds these classes from the message alone and drops the condition name. Campaign `c5228f22…` stopped at its first race for this reason: Delta had refused the statement with a listed name, but `getCondition()` returned nothing. The adapter reported an unknown outcome, which was safe. The four classes stand for the same refusals as the names.
+
+The names are the complete list of the Databricks documentation for [append](https://docs.databricks.com/aws/en/error-messages/delta-concurrent-append-error-class), [delete-read](https://docs.databricks.com/aws/en/error-messages/delta-concurrent-delete-read-error-class) and [delete-delete](https://docs.databricks.com/aws/en/error-messages/delta-concurrent-delete-delete-error-class) conflicts, read on 1 January 2027: 11, 12 and 12 names with a suffix, the three names without one, and the write conflict of the open-source catalogue.
 
 | Name | Where it was seen |
 | --- | --- |
-| `DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES` | **Databricks**, Phase 8: 8 of the 15 lost races. Returned by `getCondition()` itself |
+| `DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES` | **Databricks.** Phase 8: 8 of the 15 lost races, returned by `getCondition()` in notebooks. Campaign `c5228f22…`: in the query history, not in `getCondition()` of the local client |
 | `DELTA_CONCURRENT_APPEND.WITHOUT_HINT` | Open-source Delta 4.1, local: inserts and updates |
 | `DELTA_CONCURRENT_DELETE_READ.WITHOUT_HINT` | Open-source Delta 4.1, local: delete against replace |
 | `DELTA_CONCURRENT_APPEND`, `DELTA_CONCURRENT_DELETE_READ`, `DELTA_CONCURRENT_DELETE_DELETE`, `DELTA_CONCURRENT_WRITE` | Not seen. In the error catalogue of open-source Delta |
-| The other names with `.WITHOUT_HINT` or `.WITH_PARTITION_HINT` | Not seen. In the same catalogue |
+| The other names with `.WITHOUT_HINT` or `.WITH_PARTITION_HINT` | Not seen. In both catalogues |
+| All other names with a suffix | Not seen. In the Databricks documentation only |
 
 The other 7 losers of Phase 8 got no exception: their statement ran and found its condition no longer true.
 
@@ -62,7 +72,9 @@ The other 7 losers of Phase 8 got no exception: their statement ran and found it
 
 | Environment | What the adapter receives | Result for the loser |
 | --- | --- | --- |
-| Databricks, Phase 8 | An exception with `getCondition()` | Recognised by the Phase 8 probes with the same method. These adapters have not run there |
+| Databricks notebooks, Phase 8 | An exception with a name in `getCondition()` | Recognised by the Phase 8 probes with the same method |
+| Local Databricks Connect 17.3.18 | One of the four classes, without a name | Recognised by the class. Checked offline with the real client library. A real race with this version of the adapter has not run |
+| Nightly job on Databricks | Not known which of the two | Both are recognised |
 | Local classic PySpark, unmodified | `Py4JJavaError` without `getCondition()` | **Unknown outcome**, `StorageError`; for the guard `PublisherBusy`, because the winner is visible. Still one winner in every race |
 | Local classic PySpark, with the test wrapper | The wrapper reads the name from the Java exception and offers it through `getCondition()` | The matching refusal |
 
@@ -94,7 +106,7 @@ Monitoring may read, never write:
 
 ## Required runtime validation
 
-Nothing of this is proven yet. Each point needs the approved runtime campaign on Databricks:
+Points 1, 2 and 6 passed on 2026-12-31 through a local Databricks Connect session; point 6 is still open for the job log. Everything else is not proven. Each point needs the approved runtime campaign on Databricks:
 
 1. Setup script 19 applies: three `Serializable` tables, five constraints, one guard row.
    The object-key constraint must accept `data/current.json` and `data/v/<id>/jobs.json` and reject both with a line break at the end: `\n`, `\r`, `\r\n`, U+0085, U+2028, U+2029. Under Java's rules, which Spark follows for `RLIKE`, `$` alone accepts all six. The added `LIKE '%.json'` closes that. Local Spark and local Delta confirm it. The Databricks engine, including Photon, is not checked. The rule assumes the default collation of `object_key`, `UTF8_BINARY`.

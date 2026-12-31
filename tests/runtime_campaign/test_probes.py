@@ -1,5 +1,6 @@
 """Tests for Phase 9 Delta publication runtime probes, including mutation checks."""
 from dataclasses import replace
+import re
 import sqlite3
 import threading
 import unittest
@@ -17,6 +18,7 @@ from data_platform.publishing.errors import (
 )
 from tests.publishing.delta_support import DeltaError, FakeDelta, rlike
 from tests.publishing_runtime import probes
+from tests.runtime_campaign import driver
 
 READY = probes.ready
 DESCRIBE = probes.describe
@@ -252,6 +254,31 @@ class ContentionRaces(ProbeCase):
         self.assertEqual((type(caught.exception), caught.exception.names),
                          (probes.UnlistedConflict, ["DELTA_NEW_UNKNOWN_CONFLICT"]))
         self.assertNotIn("DELTA_NEW_UNKNOWN_CONFLICT", da.CONFLICTS)
+
+    def test_a_race_lost_with_a_typed_conflict_is_judged_and_recorded(self):
+        """What Databricks Connect did in campaign c5228f22: the class without the name."""
+        try:
+            from delta.exceptions import ConcurrentAppendException
+        except ImportError:
+            self.skipTest("the delta package is not installed")
+        for message, name in (("[DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES] Transaction conflict", "DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES"),
+                              ("Transaction conflict", "no name")):
+            armed = probes.arm(self.spark, self.campaign, "create_object")
+            with mock.patch.object(probes, "_barrier", lambda *a: None):
+                storage = probes.ProbeStorage(self.spark, self.campaign)
+                loser = probes.ProbeStorage(self.spark, self.campaign)
+                storage.create(armed["object_key"], b'{"worker":"A"}', cache_control="x")
+                self.spark.next_error = type("Typed", (ConcurrentAppendException,), {"getCondition": lambda self: None})(message)
+                with self.assertRaises(ObjectExists):
+                    loser.create(armed["object_key"], b'{"worker":"B"}', cache_control="x")
+            self.assertEqual(loser._unlisted, [])
+            self.assertRegex(loser._observed[0], rf"Typed \({re.escape(name)}\)$")
+            won = dict(worker="A", execution="1", won=True, error_type=None, conflicts=[], unlisted_conflicts=[])
+            lost = dict(worker="B", execution="2", won=False, error_type="ObjectExists", conflicts=loser._observed,
+                        unlisted_conflicts=[])
+            verdict = probes.judge(self.spark, armed, [won, lost])
+            self.assertEqual((verdict["winner"], verdict["loser_conflicts"]), ("A", loser._observed))
+            driver.check_receipt_safe(verdict)
 
     def test_judge_rejects_two_winners_wrong_effect_and_same_execution(self):
         armed, outcomes = self._run_race("create_object")

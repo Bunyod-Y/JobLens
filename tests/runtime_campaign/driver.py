@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 from time import monotonic
+import traceback
 from typing import Any, Callable
 
 from tests.publishing_runtime import probes
@@ -344,6 +345,22 @@ def _safe_error_code(exc: Exception) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", type(exc).__name__)[:64]
 
 
+def _failure_facts(exc: BaseException) -> dict:
+    """Class and place of a failure. Both come from code, so neither can hold private data.
+    The message is left out: it can quote statements, addresses or content."""
+    known, detail = exc, None
+    while known is not None and detail is None:
+        detail, known = getattr(known, "detail", None), known.__cause__
+    if not (isinstance(detail, str) and re.fullmatch(r"[A-Za-z0-9_.]{1,160}", detail)):
+        detail = f"{type(exc).__module__}.{type(exc).__qualname__}"
+    root, place = Path(__file__).resolve().parents[2], None
+    for frame in traceback.extract_tb(exc.__traceback__):
+        path = Path(frame.filename)
+        if frame.name != "require" and path.is_absolute() and path.resolve().is_relative_to(root):
+            place = f"{path.resolve().relative_to(root).as_posix()}:{frame.lineno}"
+    return {"type": detail, "place": place}
+
+
 def run_campaign(
     config: CampaignConfig,
     handlers: dict[str, Callable[[StepSpec], dict]],
@@ -384,7 +401,7 @@ def run_campaign(
         summary = {}
         unlisted_conflicts = []
         not_checked = []
-        error_code = None
+        error_code = failure = None
 
         try:
             outcome = handlers[spec.name](spec)
@@ -413,7 +430,8 @@ def run_campaign(
         except Exception as exc:
             elapsed = max(0.0, timer() - t0)
             result = "FAIL"
-            error_code = _safe_error_code(exc)
+            error_code, failure = _safe_error_code(exc), _failure_facts(exc)
+            summary = getattr(exc, "summary", None) or {}
             not_checked = ["subsequent steps skipped after failure"]
 
         ended_dt = clock()
@@ -433,6 +451,7 @@ def run_campaign(
             "unlisted_conflicts": sorted(set(unlisted_conflicts)),
             "not_checked": not_checked,
             "error_code": error_code,
+            "failure": failure,
         }
         payload = _safe_payload(payload)
         result = payload["result"]

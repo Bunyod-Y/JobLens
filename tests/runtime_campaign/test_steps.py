@@ -411,6 +411,25 @@ class Expectations(CampaignCase):
         self.assertEqual((receipt["unlisted_conflicts"], receipt["summary"]["races"], len(receipt["summary"]["verdicts"])),
                          (["DELTA_NEW"], 4, 4))
 
+    def test_a_failed_race_keeps_the_verdicts_before_it(self):
+        """Wherever the race fails: while it is armed, while it runs, or when it is judged."""
+        for name in ("arm", "judge", "together"):
+            with self.subTest(fails=name):
+                self.setUp()
+                owner = self.platform if name == "together" else probes
+                real_call, calls = getattr(owner, name), []
+
+                def broken(*args):
+                    calls.append(1)
+                    if len(calls) == 5:
+                        raise RuntimeError("broken")
+                    return real_call(*args)
+                self.replace(owner, name, broken)
+                self.stops("probes_contention", "RuntimeError")
+                receipt = self.receipt("probes_contention")
+                self.assertEqual((receipt["summary"]["races"], len(receipt["summary"]["verdicts"])), (4, 4))
+                self.assertEqual(receipt["summary"]["kind"], probes.RACES[1])
+
     def test_a_cancellation_that_left_nothing_to_take_over_stops(self):
         def ended(run_id, key):
             for name in stages.TASKS:  # the whole night ended before the cancellation arrived

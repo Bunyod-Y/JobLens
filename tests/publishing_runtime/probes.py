@@ -134,6 +134,12 @@ def _extract_condition(exc):
     return cond if type(cond) is str else None
 
 
+def _quoted_name(exc):
+    """The condition name at the start of a message, for the record only. Nothing depends on it."""
+    found = re.match(r"\s*(?:\([\w.]+\)\s*)?\[(DELTA_[A-Z_]+(?:\.[A-Z_]+)?)\]", str(exc))
+    return found[1] if found else "no name"
+
+
 class _CampaignTableMixin:
     """Redirect a real Delta adapter to a campaign probe table and record observed conflicts."""
 
@@ -168,14 +174,15 @@ class _CampaignTableMixin:
             with da._unlogged():
                 self._spark.sql(text, args=args).collect()
         except Exception as exc:
+            refusal = da._refusal(exc)  # the decision of the adapter itself
+            if refusal is not None:
+                self._observed.append(refusal if _extract_condition(exc) else f"{refusal} ({_quoted_name(exc)})")
+                return False
             cond = _extract_condition(exc)
             if cond is not None:
-                if cond in da.CONFLICTS:
-                    self._observed.append(cond)
-                    return False
                 self._unlisted.append(cond)
-                raise StorageError(f"{self._name} unlisted conflict condition ({cond})") from None
-            raise StorageError(self._reason("write has no known outcome", exc)) from None
+                raise self._failed(StorageError, "unlisted conflict condition", exc) from None
+            raise self._failed(StorageError, "write has no known outcome", exc) from None
         return True
 
 

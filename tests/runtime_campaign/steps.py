@@ -232,17 +232,20 @@ class Steps:
         verdicts, names = [], Counter()
         for kind in probes.RACES:
             for _ in range(3):
-                armed = probes.arm(self.spark, self.campaign, kind)
                 try:
+                    armed = probes.arm(self.spark, self.campaign, kind)
                     outcomes = self.platform.together(
                         lambda spark, worker, session: probes.contend(spark, armed, worker, session))
                     unlisted = sorted({name for item in outcomes for name in item["unlisted_conflicts"]})
+                    verdict = None if unlisted else probes.judge(self.spark, armed, outcomes)
                 except probes.UnlistedConflict as finding:
                     unlisted = finding.names
+                except Exception as failure:  # keep what was already proven
+                    failure.summary = {"races": len(verdicts), "kind": kind, "verdicts": verdicts}
+                    raise
                 if unlisted:
                     raise StepBlocked("UNLISTED_DELTA_CONFLICT", unlisted_conflicts=unlisted,
                                       summary={"races": len(verdicts), "kind": kind, "verdicts": verdicts})
-                verdict = probes.judge(self.spark, armed, outcomes)
                 names.update(verdict["loser_conflicts"] or ["none: the condition no longer held"])
                 verdicts.append({key: verdict[key] for key in ("kind", "winner", "loser_error", "loser_conflicts")})
         return {"races": len(verdicts), "native_conflicts": dict(names), "verdicts": verdicts}

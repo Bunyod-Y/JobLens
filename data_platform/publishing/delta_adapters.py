@@ -37,11 +37,20 @@ from .registry import (_SNAPSHOT_ID, TRANSITIONS, VALIDATING, PublicationRecord,
 from .storage import IMMUTABLE_PREFIX, SnapshotStorage, StorageCapabilities, StoredObject
 
 # Conditions with which Delta refuses a commit. Exact names only: an unknown one is an
-# unknown outcome. ROW_LEVEL_CHANGES was observed on Databricks in Phase 8, the two hints
-# are the names of open-source Delta. Origin of every name: docs/durable_publication.md
-CONFLICTS = frozenset({"DELTA_CONCURRENT_WRITE", "DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES"} | {
+# unknown outcome. This is the complete list of the Databricks documentation for the three
+# kinds, plus the write conflict. What was seen where: docs/durable_publication.md
+_HINTS = ("ALLOTTED_TIME_EXCEEDED CHANGE_TYPE_COLUMN METADATA_CHANGE PARTITIONED_TABLE_WITHOUT_MERGE_SOURCE "
+          "PREDICATES_NEED_REWRITE PROTOCOL_CHANGE ROW_LEVEL_CHANGES WHOLE_TABLE_READ WHOLE_TABLE_REPLACE "
+          "WITHOUT_HINT WITH_PARTITION_HINT").split()
+CONFLICTS = frozenset({"DELTA_CONCURRENT_WRITE"} | {
     f"DELTA_CONCURRENT_{kind}{hint}" for kind in ("APPEND", "DELETE_READ", "DELETE_DELETE")
-    for hint in ("", ".WITHOUT_HINT", ".WITH_PARTITION_HINT")})
+    for hint in ("", *(f".{name}" for name in _HINTS))} | {
+    f"DELTA_CONCURRENT_{kind}.EMPTY_READ_PREDICATES" for kind in ("DELETE_READ", "DELETE_DELETE")})
+# The same four conflicts as Python classes. Databricks Connect builds them from the message
+# alone and drops the condition name. The classes for metadata, protocol and transaction
+# conflicts and their common base are left out on purpose: those stay unknown.
+CONFLICT_TYPES = ("ConcurrentWriteException", "ConcurrentAppendException", "ConcurrentDeleteReadException",
+                  "ConcurrentDeleteDeleteException")
 # The guard serializes publishers, so a repeated conflict means something else is wrong.
 ATTEMPTS = 3
 # Accepts exactly the keys of the CHECK constraint of script 19. No other object can exist.
@@ -54,6 +63,25 @@ def _condition(exc):
     except Exception:
         return None
     return condition if type(condition) is str else None
+
+
+def _refusal(exc):
+    """What proves that Delta refused the commit, so that the statement has no effect: a listed
+    condition name or, only when the exception has no name at all, one of the four classes.
+    None for everything else: the outcome is unknown. Message text is never used."""
+    condition = _condition(exc)
+    if condition is not None:
+        return condition if condition in CONFLICTS else None
+    try:
+        from delta import exceptions as known
+    except Exception:  # not installed, or not usable with this PySpark
+        return None
+    kinds = tuple(kind for kind in (getattr(known, name, None) for name in CONFLICT_TYPES) if isinstance(kind, type))
+    return _kind(exc) if isinstance(exc, kinds) else None
+
+
+def _kind(exc):
+    return f"{type(exc).__module__}.{type(exc).__qualname__}"
 
 
 class _Silence:
@@ -133,12 +161,17 @@ class _DeltaTable:
         # Never the driver's own message: it can quote statement parameters.
         return f"{self._name} {action} ({_condition(exc) or type(exc).__name__})"
 
+    def _failed(self, kind, action, exc):
+        failure = kind(self._reason(action, exc))
+        failure.detail = _condition(exc) or _kind(exc)  # for a receipt: a name, never a message
+        return failure
+
     def _query(self, text, **args):
         try:
             with _unlogged():
                 return self._spark.sql(text, args=args).collect()
         except Exception as exc:
-            raise self.unreadable(self._reason("could not be read", exc)) from None
+            raise self._failed(self.unreadable, "could not be read", exc) from None
 
     def _write(self, text, **args):
         """True when the statement ended, False when Delta refused it as a conflict."""
@@ -146,10 +179,10 @@ class _DeltaTable:
             with _unlogged():
                 self._spark.sql(text, args=args).collect()
         except Exception as exc:
-            if _condition(exc) in CONFLICTS:
+            if _refusal(exc) is not None:
                 return False
             self.open_writes += 1
-            raise StorageError(self._reason("write has no known outcome", exc)) from None
+            raise self._failed(StorageError, "write has no known outcome", exc) from None
         except BaseException:  # interrupted from outside; the statement goes on without us
             self.open_writes += 1
             raise
