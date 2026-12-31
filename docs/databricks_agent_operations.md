@@ -86,13 +86,15 @@ Use the child task run ID for multi-task output. Review `$out.error`,
 Output can be truncated. Capture only reviewed fields and sanitized errors in
 the approved evidence location. Keep existing evidence intact.
 
-Manage job definitions through the existing bundle. On develop the bundle is
-absent. The feature worktree is D:\JobLens-phase-8-orchestration, target
-`test` only. Run the following from a clean copy of that bundle root with its
-resources, contracts and data_platform directories. Validation can create local
-cache files. Leave active worktrees and private overrides untouched.
+## Asset Bundle validation
+
+The repository root `D:\JobLens` contains `databricks.yml`. It includes
+`resources/*.job.yml` and defines a single target, `test`, with triggers paused
+by default. When authorized, validate the existing bundle from the repository
+root. Validation can create local cache files. Leave private overrides untouched.
 
 ```powershell
+Set-Location -LiteralPath 'D:\JobLens' -ErrorAction Stop
 databricks bundle validate --strict -t test -p DEFAULT
 ```
 
