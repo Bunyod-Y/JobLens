@@ -16,11 +16,13 @@ Checks read durable state, including the original winner positions in DQ-06.
 """
 
 import json
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 from pyspark.sql import SparkSession
 
 from data_platform.bronze.timeline import expected_status, references
+from data_platform.quality._merge_source import merge_source
 from data_platform.shared import metadata_reader as md
 
 
@@ -52,14 +54,30 @@ def _manifest():
     return md.table("metadata", "query_manifests")
 
 
+# A direct check writes immediately. Only the suite defers its rows until all
+# checks return. Keep concurrent and nested suite calls in separate contexts.
+_pending = ContextVar("bronze_quality_rows", default=None)
+
+
+def _merge(rows):
+    t = md.table("metadata", "data_quality_results")
+    spark = _spark()
+    with merge_source(spark, rows, "jl_dq_src") as view:
+        spark.sql(
+            f"MERGE INTO {t} AS tgt USING {view} AS src "
+            f"ON tgt.quality_result_id = src.quality_result_id "
+            f"WHEN MATCHED THEN UPDATE SET result_status = src.result_status, severity = src.severity, "
+            f"  expected_value = src.expected_value, actual_value = src.actual_value, "
+            f"  failed_record_count = src.failed_record_count, checked_at = src.checked_at "
+            f"WHEN NOT MATCHED THEN INSERT *"
+        )
+
+
 def _record(run_id, check_id, check_name, severity, status, table_name,
             expected=None, actual=None, failed_count=0, error_code=None):
-    """Idempotent evidence write: MERGE on quality_result_id (run#check#table),
-    so recovery re-runs refresh rather than duplicate rows."""
-    t = md.table("metadata", "data_quality_results")
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     error_code_sql = "NULL" if error_code is None else f"'{_esc(error_code)}'"
-    _spark().sql(
+    row = (
         f"SELECT concat('{_esc(run_id)}', '#', '{_esc(check_id)}', '#', '{_esc(table_name)}') "
         f"  AS quality_result_id, "
         f"'{_esc(run_id)}' AS run_id, 'bronze' AS layer, "
@@ -70,15 +88,12 @@ def _record(run_id, check_id, check_name, severity, status, table_name,
         f"{int(failed_count)} AS failed_record_count, '{_esc(status)}' AS result_status, "
         f"timestamp('{now}') AS checked_at, {error_code_sql} AS error_code, "
         f"timestamp('{now}') AS created_at"
-    ).createOrReplaceTempView("jl_dq_src")
-    _spark().sql(
-        f"MERGE INTO {t} AS tgt USING jl_dq_src AS src "
-        f"ON tgt.quality_result_id = src.quality_result_id "
-        f"WHEN MATCHED THEN UPDATE SET result_status = src.result_status, severity = src.severity, "
-        f"  expected_value = src.expected_value, actual_value = src.actual_value, "
-        f"  failed_record_count = src.failed_record_count, checked_at = src.checked_at "
-        f"WHEN NOT MATCHED THEN INSERT *"
     )
+    pending = _pending.get()
+    if pending is None:
+        _merge([row])
+    else:
+        pending.append(row)
     return {"check_id": check_id, "status": status, "failed_record_count": failed_count,
             "severity": severity, "expected": expected, "actual": actual}
 
@@ -273,17 +288,23 @@ def run_bronze_checks(run_id: str, source_id: str, expected_records_received: in
             rejected_count = (run["records_quarantined"] or 0) if run else 0
         except Exception:
             rejected_count = 0
-    results = [
-        br_dq_01_envelope_populated(run_id),
-        br_dq_02_identity_usable(run_id, rejected_count),
-        br_dq_03_hash_recomputes(run_id),
-        br_dq_04_no_duplicate_writes(run_id),
-        br_dq_05_helper_references_bronze(run_id),
-        br_dq_06_observations_reference_durable(run_id),
-        br_dq_07_request_reconciliation(run_id, expected_records_received,
-                                          expected_requests_attempted),
-        br_dq_08_no_sensitive_params(run_id),
-    ]
+    rows = []
+    token = _pending.set(rows)
+    try:
+        results = [
+            br_dq_01_envelope_populated(run_id),
+            br_dq_02_identity_usable(run_id, rejected_count),
+            br_dq_03_hash_recomputes(run_id),
+            br_dq_04_no_duplicate_writes(run_id),
+            br_dq_05_helper_references_bronze(run_id),
+            br_dq_06_observations_reference_durable(run_id),
+            br_dq_07_request_reconciliation(run_id, expected_records_received,
+                                              expected_requests_attempted),
+            br_dq_08_no_sensitive_params(run_id),
+        ]
+    finally:
+        _pending.reset(token)
+    _merge(rows)
     critical_failures = [r["check_id"] for r in results
                          if r["severity"] == "CRITICAL" and r["status"] == "FAIL"]
     return {"results": results, "critical_failures": critical_failures}
