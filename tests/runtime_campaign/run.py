@@ -3,16 +3,25 @@
     python -B -m tests.runtime_campaign.run --profile <name> --campaign <id> --receipts <folder>
         --approval APPROVE_PHASE_9_TEST_ONLY:<id> [--stop-after <step>] [--alert-confirmed]
 
+Needs the environment variable TZ=UTC0. The Bronze and Silver services pass UTC times without a
+zone to Spark. On Databricks the system runs in UTC; here Spark would take them as local time.
+
 ``--stop-after`` ends a session at a safe point. The same command continues later with the
 same commit. Receipts belong outside the repository, because it has to stay clean.
 """
 import argparse
 from pathlib import Path
 import sys
+import time
 
 from tests.runtime_campaign import driver
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def local_offset():
+    """Seconds between UTC and the time zone that this process uses, summer time included."""
+    return max(abs(time.timezone), abs(time.altzone) if time.daylight else 0)
 
 
 def main(argv=None, platform=None):
@@ -26,6 +35,8 @@ def main(argv=None, platform=None):
                                    target_schema=driver.REQUIRED_SCHEMA, profile=args.profile,
                                    approval_text=args.approval, repo_root=ROOT)
     commit, _ = driver.validate_start(config)  # before any client or session exists
+    if local_offset():
+        raise driver.CampaignRefused("Start with the environment variable TZ=UTC0, or timestamps are stored wrongly")
     from tests.runtime_campaign.steps import Steps
     if platform is None:
         from tests.runtime_campaign.platform import DatabricksPlatform

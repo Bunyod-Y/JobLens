@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import timedelta
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -550,6 +551,8 @@ class Scripts(CampaignCase):
     def scripts(self, first, second="print('SUMMARY: 2/2 PASS')"):
         for name, text in (("a", first), ("b", second)):
             (self.root / "tests" / f"{name}.py").write_text(text, encoding="utf-8")
+        for path in self.receipts.glob("*_state_script_*.json"):  # every call is a new commit
+            path.unlink()
         return self.original(steps.Steps(self.platform, self.config, self.commit_all()))
 
     def commit_all(self):
@@ -669,6 +672,40 @@ class Scripts(CampaignCase):
         before = list(sys.path)
         found = self.scripts("import sys; sys.path.insert(0, 'X'); print('x\\nSUMMARY: 35/35 PASS')")
         self.assertEqual((found, sys.path), ({"a": "35/35", "b": "2/2", "modules_from_the_checkout": 0}, before))
+
+    def test_silver_is_settled_right_before_the_script_that_counts_all_new_rows(self):
+        order, status = [], {"status": "SUCCESS"}
+        service = NS(run_silver_processing=lambda config: order.append(("silver", config)) or status)
+        fixtures = NS(seed_silver_infrastructure=lambda tag: order.append("seeded"), silver_config=lambda: "synthetic")
+        self.replace(builtins, "print", lambda *text, real_print=print, **options: (
+            order.append(text[0]) if str(text[0]).startswith("ran") else real_print(*text, **options)))
+        self.replace(steps, "COUNTS_ALL_NEW_ROWS", "tests/b.py")
+        with mock.patch.dict(sys.modules, {"data_platform.silver.silver_service": service, "tests.silver": NS(fixtures=fixtures)}):
+            self.scripts("print('ran a'); print('SUMMARY: 35/35 PASS')", "print('ran b'); print('SUMMARY: 2/2 PASS')")
+            self.assertEqual(order, ["ran a", "seeded", ("silver", "synthetic"), "ran b"])
+            order.clear()
+            status["status"] = "BLOCKED"
+            with self.assertRaises(driver.StepBlocked) as caught:
+                self.scripts("print('ran a'); print('SUMMARY: 35/35 PASS')", "print('ran b'); print('SUMMARY: 2/2 PASS')")
+        self.assertEqual((caught.exception.code, caught.exception.summary),
+                         ("SILVER_BACKLOG_NOT_SETTLED", {"a": "35/35", "silver_status": "BLOCKED"}))
+        self.assertNotIn("ran b", order)
+
+    def test_a_passed_script_is_not_repeated_after_an_interruption(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.scripts("print('SUMMARY: 35/35 PASS')", "raise KeyboardInterrupt")
+        commit = json.loads(next(self.receipts.glob("*_state_script_a.json")).read_text())["commit"]
+        ran = []
+        self.replace(steps.runpy, "run_path", lambda path, run_name: ran.append(Path(path).name) or print("SUMMARY: 2/2 PASS"))
+        found = self.original(steps.Steps(self.platform, self.config, commit))
+        self.assertEqual((ran, found["a"], found["b"]), (["b.py"], "35/35", "2/2"))
+
+    def test_the_script_that_counts_all_rows_is_the_first_silver_script(self):
+        names = list(self.names)
+        self.assertEqual(names.index(steps.COUNTS_ALL_NEW_ROWS), 2)
+        self.assertTrue(all("bronze" in name for name in names[:2]) and all("silver" in name for name in names[2:]))
+        text = (Path(__file__).resolve().parents[2] / steps.COUNTS_ALL_NEW_ROWS).read_text(encoding="utf-8")
+        self.assertIn('res["metrics"]["records_inserted"] == 29', text)
 
     def test_failures_and_unfinished_scripts_stop(self):
         with self.assertRaises(driver.StepBlocked) as caught:
@@ -892,6 +929,7 @@ class Command(CampaignCase):
         manifest = Path(run.ROOT, "docs", "phase_9_runtime_manifest.md").read_text(encoding="utf-8")
         for text in (manifest, run.__doc__):
             self.assertRegex(text, r"python -B -m tests\.runtime_campaign\.run")
+            self.assertIn("UTC0", text)
             self.assertNotRegex(text, r"python -m tests\.runtime_campaign")
 
     def test_nothing_is_opened_without_approval_and_a_clean_checkout(self):
@@ -904,8 +942,22 @@ class Command(CampaignCase):
                 run.main([*arguments, "--approval", self.config.approval_text])
         opened.assert_not_called()
 
+    def test_a_local_time_zone_other_than_utc_is_refused(self):
+        arguments = ["--profile", "TEST", "--campaign", self.campaign, "--receipts", str(self.receipts),
+                     "--approval", self.config.approval_text]
+        with mock.patch.object(run, "ROOT", self.root), mock.patch.object(run, "local_offset", lambda: 18000), \
+                mock.patch.object(real, "DatabricksPlatform") as opened, self.assertRaisesRegex(driver.CampaignRefused, "TZ=UTC0"):
+            run.main(arguments)
+        opened.assert_not_called()
+        root = Path(__file__).resolve().parents[2]
+        for zone, offset in (("UTC0", "0"), ("XYZ-5", "18000"), ("ABC0DEF", "3600")):
+            done = subprocess.run([sys.executable, "-B", "-c", "from tests.runtime_campaign import run; print(run.local_offset())"],
+                                  cwd=root, capture_output=True, text=True, env={**os.environ, "TZ": zone})
+            self.assertEqual(done.stdout.strip(), offset, (zone, done.stderr[-300:]))
+
     def test_a_session_can_stop_after_a_step(self):
         self.platform.definition["commits"] = [self.commit]
+        self.replace(run, "local_offset", lambda: 0)
         with mock.patch.object(run, "ROOT", self.root), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(run.main(["--profile", "TEST", "--campaign", self.campaign, "--receipts", str(self.receipts),
                                        "--approval", self.config.approval_text, "--stop-after", "apply_scripts"],

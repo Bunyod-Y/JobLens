@@ -28,10 +28,10 @@ The order was changed in Phase 9 package D to save compute. All 14 original step
 From a clean checkout of the campaign commit, with the SDK environment of [databricks_agent_operations.md](databricks_agent_operations.md):
 
 ```powershell
-python -B -m tests.runtime_campaign.run --profile <name> --campaign <32 hex> --receipts <folder outside the repository> --approval APPROVE_PHASE_9_TEST_ONLY:<32 hex> --stop-after probes_unknown_outcome
+$env:TZ = 'UTC0'; python -B -m tests.runtime_campaign.run --profile <name> --campaign <32 hex> --receipts <folder outside the repository> --approval APPROVE_PHASE_9_TEST_ONLY:<32 hex> --stop-after probes_unknown_outcome
 ```
 
-The same command without `--stop-after`, or with a later step, continues from the receipts. **`-B` is required:** otherwise Python writes `__pycache__` folders into the checkout, and the campaign refuses to run from a checkout with untracked files. The commit must be the same. A `FAIL` or `BLOCKED` receipt ends the campaign: correct, commit, and start a new campaign ID.
+The same command without `--stop-after`, or with a later step, continues from the receipts. **`-B` is required:** otherwise Python writes `__pycache__` folders into the checkout, and the campaign refuses to run from a checkout with untracked files. **`TZ=UTC0` is required too:** the Bronze and Silver services pass UTC times without a zone to Spark, and a local client in another zone would store them shifted. The commit must be the same. A `FAIL` or `BLOCKED` receipt ends the campaign: correct, commit, and start a new campaign ID.
 
 **Part 3 also needs `--alert-confirmed`**, after the operator has seen the alert of step 8. Without it the campaign pauses before step 14 (`PAUSED`), writes no receipt for it, and the command can be repeated with the flag.
 
@@ -39,7 +39,8 @@ The same command without `--stop-after`, or with a later step, continues from th
 
 | Interrupted in | What the repeated command does |
 | --- | --- |
-| 1, 2, 13–16 | Runs the step again |
+| 1, 2, 14–16 | Runs the step again |
+| 13 | Continues with the first script that has not passed |
 | **3–5** | **Fails on the leftovers of the first attempt. Start again with a new campaign ID.** Only campaign tables are affected; it costs part 1 |
 | 6 | Runs the step again |
 | 7–10 | Finds the same job run, waits for it and judges it. The run's own duration counts, not the local clock. A repair is never started twice |
@@ -55,7 +56,7 @@ Compute runs out for the rest of the day when the quota is used up, so the campa
 | --- | --- | --- | --- |
 | 1 · Probes | 1–6, `--stop-after probes_unknown_outcome` | 25–35 min | Only campaign tables were written |
 | 2 · Nights | 7–12, `--stop-after revocation` | 75–95 min | **Not divisible across days:** the rollback needs S1, which expires 30 hours after step 7 |
-| 3 · Scripts and comparison | 13–16 | 20–60 min, not measured before | The scripts use their own synthetic sources |
+| 3 · Scripts and comparison | 13–16 | about 110 min, estimated | The scripts use their own synthetic sources |
 
 ## Ordered steps
 
@@ -75,7 +76,7 @@ Compute runs out for the rest of the day when the quota is used up, so the campa
 | 10 | `night_two` | 30 min | Verify the second complete night. Only after a refusal: repair the cancelled run | S2 live, S1 `SUPERSEDED` | S1 missing or not superseded | S2 |
 | 11 | `rollback` | 5 min | Roll back to S1 | S1 live byte for byte, S2 `SUPERSEDED` | Any difference | S1 live |
 | 12 | `revocation` | 5 min | Revoke S1 | No pointer, no files of S1, purge still pending | Anything left | No live snapshot |
-| 13 | `integration_scripts` | 60 min | The five Bronze and Silver scripts deferred by package C | 35/35, 2/2, 24/24, 9/9 and 7/7 | Any failed or missing case, or code from another checkout | Synthetic `mocksource` rows |
+| 13 | `integration_scripts` | 180 min | The five Bronze and Silver scripts deferred by package C. Before the first Silver script one Silver run processes what the Bronze scripts left behind | 35/35, 2/2, 24/24, 9/9 and 7/7 | Any failed or missing case, or code from another checkout | Synthetic `mocksource` rows |
 | 14 | `test_alert` | 2 min | Confirm that the alert of step 8 arrived (`--alert-confirmed`) | Alert configured and confirmed | No address. Without the confirmation: a pause, not a failure | Nothing |
 | 15 | `status_checker` | 2 min | `tools/ops_status.py` without compute | A status with the paused schedule. `CRITICAL` is expected: there is no live snapshot and the last run may have failed | Health file missing | Nothing |
 | 16 | `compare_phase_8` | 3 min | Compare production, time and statements | 21 targets unchanged; difference to 18 minutes and 863 statements recorded | Any changed production target | Nothing |
@@ -89,8 +90,8 @@ Compute runs out for the rest of the day when the quota is used up, so the campa
 | Cancelled night, takeover night | 2 | Cancelled in Silver after 6–8 min; the takeover also finishes Silver | 30–35 min |
 | Repair, only after a refusal | 0–1 | 12–15 min | 0–15 min |
 | Rollback, revocation, checks | none | | 5–8 min |
-| Integration scripts | none | Never measured | 20–60 min |
-| **Total** | **4 job runs** | | **about 2–3 hours over three sessions** |
+| Integration scripts | none | Never measured. 58 ingestions and 19 Silver runs, with the fastest times of Phase 8 and the pauses of the local client | about 100 min |
+| **Total** | **4 job runs** | | **about 3.5 to 4 hours over three sessions** |
 
 The previous plan needed six job runs for the same evidence: two complete nights, a failed night, a cancelled and a takeover run, and an alert run. Now the takeover night is also the second complete night, and the failed night also triggers the test alert. The Free Edition quota itself is not published, so whether one part fits into a day is unknown.
 

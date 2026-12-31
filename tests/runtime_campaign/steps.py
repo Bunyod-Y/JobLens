@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import runpy
 import sys
+import time
 
 from data_platform.gold import inputs
 from data_platform.gold.context import snapshot_id
@@ -38,6 +39,7 @@ PHASE_8_STATEMENTS = 863
 SCRIPTS = {"tests/bronze/test_bronze_ingestion.py": 35, "tests/bronze/test_bronze_recovery.py": 2,
            "tests/silver/test_silver_transformations.py": 24, "tests/silver/test_silver_history.py": 9,
            "tests/silver/test_silver_recovery.py": 7}
+COUNTS_ALL_NEW_ROWS = "tests/silver/test_silver_transformations.py"
 # The 21 production targets of the Phase 8 baseline.
 PRODUCTION = tuple(f"joblens.{name}" for name in (
     "bronze.adzuna_jobs", "bronze.latest_payload_hash", "gold.filter_options", "gold.homepage_metrics",
@@ -431,25 +433,43 @@ class Steps:
 
     def integration_scripts(self):
         """Each script runs in this process against the campaign commit. Imports of project code
-        from anywhere else are refused before that code runs, see origins.py."""
+        from anywhere else are refused before that code runs, see origins.py. A script that has
+        passed is not repeated when this long step is interrupted."""
         root, results = Path(self.config.repo_root).resolve(), {}
         self._approved_checkout()
         self.spark  # the active session of the scripts
         for name in SCRIPTS:
             if not (root / name).resolve().is_relative_to(root):
                 raise origins.CheckoutMismatch(f"{name} is not a file of the campaign checkout")
-            output, path = io.StringIO(), list(sys.path)
-            try:
-                with redirect_stdout(output), origins.only(root):
-                    runpy.run_path(str(root / name), run_name="campaign")
-            finally:
-                sys.path[:] = path
-            found = re.findall(r"SUMMARY: (\d+)/(\d+) PASS", output.getvalue())
-            require(len(found) == 1, f"{name} did not finish")
-            results[Path(name).stem] = f"{found[0][0]}/{found[0][1]}"
-            if found[0][0] != found[0][1] or int(found[0][1]) < SCRIPTS[name]:
-                raise StepBlocked("INTEGRATION_SCRIPT_FAILED", summary=results)
+            results.update(self._once(f"script_{Path(name).stem}", lambda: self._script(root, name, results)))
         return {**results, "modules_from_the_checkout": self._approved_checkout()}
+
+    def _script(self, root, name, earlier):
+        output, path = io.StringIO(), list(sys.path)
+        try:
+            with redirect_stdout(output), origins.only(root):
+                if name == COUNTS_ALL_NEW_ROWS:
+                    self._settle_silver(earlier)
+                runpy.run_path(str(root / name), run_name="campaign")
+        finally:
+            sys.path[:] = path
+        found = re.findall(r"SUMMARY: (\d+)/(\d+) PASS", output.getvalue())
+        require(len(found) == 1, f"{name} did not finish")
+        result = {Path(name).stem: f"{found[0][0]}/{found[0][1]}"}
+        if found[0][0] != found[0][1] or int(found[0][1]) < SCRIPTS[name]:
+            raise StepBlocked("INTEGRATION_SCRIPT_FAILED", summary={**earlier, **result})
+        return result
+
+    @staticmethod
+    def _settle_silver(earlier):
+        """Process what earlier scripts and sessions left in Bronze. Silver takes every row of
+        the synthetic source since its last run, and SL-22 expects only the rows of its own batch."""
+        from data_platform.silver.silver_service import run_silver_processing
+        from tests.silver import fixtures
+        fixtures.seed_silver_infrastructure(str(int(time.time())))
+        status = run_silver_processing(fixtures.silver_config())["status"]
+        if status != "SUCCESS":
+            raise StepBlocked("SILVER_BACKLOG_NOT_SETTLED", summary={**earlier, "silver_status": str(status)})
 
     def test_alert(self):
         job, night = self.platform.job(), self._before("failed_night")
