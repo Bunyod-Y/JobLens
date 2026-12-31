@@ -24,12 +24,12 @@ def value(field):
 
 
 def age(now, run):
-    if type(run.start_time) is not int or run.start_time <= 0:
-        raise ValueError
-    elapsed = now.timestamp() - run.start_time / 1000
-    if elapsed < 0:
-        raise ValueError
-    return elapsed / 3600
+    """Return hours, or None when this run's start cannot establish an age."""
+    start_ms = getattr(run, "start_time", None)
+    now_ms = now.timestamp() * 1000
+    if type(start_ms) is not int or not 0 < start_ms <= now_ms:
+        return None
+    return (now_ms - start_ms) / 3_600_000
 
 
 def job_checks(jobs, now, expect_paused, add):
@@ -55,11 +55,18 @@ def job_checks(jobs, now, expect_paused, add):
     if latest is None:
         add("CRITICAL" if active else "UNKNOWN", "no runs")
         return
-    if active and age(now, latest) > FRESH_HOURS:
-        add("CRITICAL", "no recent start")
+    if active:
+        latest_age = age(now, latest)
+        if latest_age is None:
+            add("UNKNOWN", "latest start unavailable")
+        elif latest_age > FRESH_HOURS:
+            add("CRITICAL", "no recent start")
     # A queued run can hide both an older active run and the last completed result.
     for run in jobs.list_runs(job_id=job_id, active_only=True):
-        if age(now, run) > STALE_HOURS:
+        active_age = age(now, run)
+        if active_age is None:
+            add("UNKNOWN", "active run start unavailable")
+        elif active_age > STALE_HOURS:
             add("CRITICAL", "active over limit")
             break
     last = next(iter(jobs.list_runs(job_id=job_id, completed_only=True, limit=1)), None)

@@ -119,6 +119,38 @@ class Checker(unittest.TestCase):
         self.jobs.last = []
         self.check("UNKNOWN")
 
+    def test_invalid_start_does_not_hide_failed_completion(self):
+        self.jobs.last[0].state.result_state = "FAILED"
+        invalid = [Row(), Row(start_time=None), Row(start_time=0), Row(start_time=-1),
+                   Row(start_time="bad"), Row(start_time=True), run(-1),
+                   Row(start_time=run(0).start_time + 1)]
+        for state in ("RUNNING", "QUEUED"):
+            for bad in invalid:
+                with self.subTest(state=state, start=vars(bad)):
+                    bad.state = Row(life_cycle_state=state)
+                    self.jobs.latest = [bad] if state == "QUEUED" else [run(1)]
+                    self.jobs.active = [bad]
+                    with redirect_stdout(StringIO()) as output, patch.object(ops, "datetime") as clock:
+                        clock.now.return_value = NOW
+                        code = ops.main(["--profile", "chosen"], lambda **kw: self.client)
+                    self.assertEqual(code, 2)
+                    self.assertIn("CRITICAL last FAILED", output.getvalue())
+                    self.assertIn("UNKNOWN", output.getvalue())
+
+    def test_invalid_age_is_local_to_one_run(self):
+        self.jobs.latest = [Row()]
+        self.assertIn("last SUCCESS", self.check("UNKNOWN"))
+        self.jobs.latest = [run(1)]
+        self.jobs.active = [run(-1), run(7)]
+        self.assertIn("active over limit", self.check("CRITICAL"))
+
+    def test_valid_start_controls(self):
+        self.jobs.latest = [run(0)]
+        self.jobs.active = [run(0), run(6)]
+        self.assertIn("last SUCCESS", self.check("OK"))
+        self.jobs.last[0].state.result_state = "FAILED"
+        self.assertIn("last FAILED", self.check("CRITICAL"))
+
     def test_recheck_expiry_without_compute(self):
         for remaining, level in [(6, "OK"), (5, "WARN"), (0, "CRITICAL"), (-1, "CRITICAL")]:
             self.files.snapshot["observed"]["expires_at"] = iso(NOW + timedelta(hours=remaining))
