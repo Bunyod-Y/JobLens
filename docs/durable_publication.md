@@ -1,0 +1,108 @@
+# Durable test publication (Phase 9, package A)
+
+**Status: local implementation. Setup script 19 is not applied and nothing here has run on Databricks.** Test-only: synthetic source, private `joblens.test` tables, no public output. The nightly job still uses its temporary rehearsal.
+
+`data_platform/publishing/delta_adapters.py` implements the three stores of the snapshot publisher on Delta tables. The publisher, its protocol and the contract in [snapshot_publisher.md](snapshot_publisher.md) are unchanged.
+
+| Port | Table | Atomic step |
+| --- | --- | --- |
+| Snapshot storage | `metadata_publication_objects`: one row per file, content as `BINARY` | Create only if the key is absent. Replace or delete only if the version matches |
+| Publication registry | `metadata_publication_registry`: one row per publication | Update only if the revision matches |
+| Publisher guard | `metadata_publisher_guard`: one row | Take only if free, at the generation that was read |
+
+The row `data/current.json` is the live pointer. Replacing it is the only step that changes what is live.
+
+**Why tables and not a volume.** A snapshot is at most 2,000,000 bytes. The documented Files API can create a file only if it is absent, but documents no conditional replace or delete, and the publisher needs all three. Phase 8 showed the same single-row pattern to be exclusive on real Delta tables in 12 races.
+
+## Failed statements
+
+| What Delta answers | Meaning | What happens |
+| --- | --- | --- |
+| A named write conflict | The statement has no effect | The condition is read again. The write is repeated, at most three times, only while the condition still holds |
+| Anything else | Unknown: the statement may have landed or may still land | `StorageError`, never repeated |
+
+* The storage declares `settled_writes=False`. After an unknown pointer or file write the publisher looks for itself, and keeps its guard if it cannot tell. An operator then follows section 7 of [snapshot_publisher.md](snapshot_publisher.md).
+* A registry write that lands late can only take effect if its revision is still current, so it never overwrites a newer decision.
+* The guard resolves a lost answer by reading. If an acquisition lands after its failure was reported, the guard stays owned until an operator releases it.
+* Error messages name the table and the Delta condition only. The driver's own message, and PySpark's log entry for a failed statement, can quote parameters and are suppressed.
+
+## Conflict classification
+
+A failed write counts as a conflict only when the exception has a method `getCondition()` that returns one of the 11 names in `delta_adapters.CONFLICTS`. The comparison is exact. Message text is never parsed.
+
+| Name | Where it was seen |
+| --- | --- |
+| `DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES` | **Databricks**, Phase 8: 8 of the 15 lost races. Returned by `getCondition()` itself |
+| `DELTA_CONCURRENT_APPEND.WITHOUT_HINT` | Open-source Delta 4.1, local: inserts and updates |
+| `DELTA_CONCURRENT_DELETE_READ.WITHOUT_HINT` | Open-source Delta 4.1, local: delete against replace |
+| `DELTA_CONCURRENT_APPEND`, `DELTA_CONCURRENT_DELETE_READ`, `DELTA_CONCURRENT_DELETE_DELETE`, `DELTA_CONCURRENT_WRITE` | Not seen. In the error catalogue of open-source Delta |
+| The other names with `.WITHOUT_HINT` or `.WITH_PARTITION_HINT` | Not seen. In the same catalogue |
+
+The other 7 losers of Phase 8 got no exception: their statement ran and found its condition no longer true.
+
+`DELTA_CONCURRENT_TRANSACTION` is in the catalogue but not in the list: it belongs to streaming writes. It and every unlisted name count as unknown.
+
+**Native behaviour and the local wrapper differ.** The local races do not show how the adapter behaves with an unmodified local session:
+
+| Environment | What the adapter receives | Result for the loser |
+| --- | --- | --- |
+| Databricks, Phase 8 | An exception with `getCondition()` | Recognised by the Phase 8 probes with the same method. These adapters have not run there |
+| Local classic PySpark, unmodified | `Py4JJavaError` without `getCondition()` | **Unknown outcome**, `StorageError`; for the guard `PublisherBusy`, because the winner is visible. Still one winner in every race |
+| Local classic PySpark, with the test wrapper | The wrapper reads the name from the Java exception and offers it through `getCondition()` | The matching refusal |
+
+The wrapper exists only in the local check scripts, not in the package. The adapters are meant for Databricks and do not translate Java exceptions.
+
+## Use
+
+```python
+from data_platform.publishing.delta_adapters import open_delta_control
+control = open_delta_control(spark)   # refuses missing or not Serializable tables
+publisher = SnapshotPublisher(
+    gold=SparkGoldSnapshotSource(), authority=SparkPermissionAuthority(),
+    storage=control.storage, registry=control.registry, guard=control.guard,
+    source_policy=SYNTHETIC_SOURCE_POLICY, channel=Channel.TEST, ttl=SNAPSHOT_TTL)
+```
+
+The adapters refuse anything outside `joblens.test`. The other safety switches stop a publication or a rollback through the publisher's gate, but never a revocation.
+
+## Reading the state
+
+Monitoring may read, never write:
+
+| Question | Query |
+| --- | --- |
+| What is live | `metadata_publication_registry` where `status = 'PUBLISHED'`, and the row `data/current.json` |
+| When does it expire | `expires_at` of that record |
+| Is a publisher active or was one interrupted | `owner IS NOT NULL` in `metadata_publisher_guard` |
+| Is a takedown or purge unfinished | `withdrawal` in `record_json`. This storage has no edge caches, so a purge always stays pending |
+
+## Required runtime validation
+
+Nothing of this is proven yet. Each point needs the approved runtime campaign on Databricks:
+
+1. Setup script 19 applies: three `Serializable` tables, five constraints, one guard row.
+2. Every statement of the three adapters works through Spark Connect, including named parameters, `BINARY` content and a file of 2,000,000 bytes.
+3. Two independent sessions race for a new object, the pointer, a delete against a replace, a registry record, a registry revision and the guard. One winner each.
+4. **The conflict names Databricks returns** for each of these races, and that `getCondition()` offers them. An unlisted name must be reported, not added on the spot.
+5. How a lost connection appears, and whether its statement can still land.
+6. PySpark writes no statement parameters to the job log.
+7. A complete publication, a replacement, a rollback and a revocation from a real Gold run.
+8. A failed night leaves the previous snapshot live.
+
+Until then the nightly job keeps its temporary rehearsal, and the schedule stays paused.
+
+## Limits
+
+* **Deleted bytes stay in the table history** until `VACUUM` removes them, 7 days by default. That is acceptable for private synthetic data. A real takedown needs a rule for this.
+* Nothing removes superseded or expired snapshots. A retention rule is still open.
+* This is not public delivery. A public store needs its own adapter or a relay, and a takedown that works without Databricks.
+
+## Tests
+
+```powershell
+python -B -W ignore::ResourceWarning -m unittest tests.publishing.test_delta_adapters tests.publishing.test_delta_protocol
+```
+
+A SQLite stand-in is built from script 19 and enforces its constraints. The accepted publisher scenarios run again over it, with a failure of every storage and registry call. A second suite ends the connection before and after every statement of a publication, a rollback and a revocation.
+
+Outside the suite, the adapters also ran on open-source Delta 4.1 on one computer: script 19, a complete cycle of publication, rollback and revocation, and six races of two sessions with three rounds each. Every race had one winner. The loser got the matching refusal only through the test wrapper described under *Conflict classification*.

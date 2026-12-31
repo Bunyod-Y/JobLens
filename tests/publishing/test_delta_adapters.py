@@ -1,0 +1,610 @@
+"""The Delta adapters themselves: setup script, refusals, conflicts, lost answers and a kill
+at every statement. A local stand-in runs the SQL; real Delta conflicts are not proven here."""
+from dataclasses import replace
+from datetime import timedelta
+import re
+import sqlite3
+import traceback
+import unittest
+from unittest import mock
+
+from data_platform.config import settings as repository_settings
+from data_platform.gold import inputs
+from data_platform.publishing import delta_adapters as da
+from data_platform.publishing.authorization import Channel, environment_problems
+from data_platform.publishing.errors import (
+    ObjectExists, ObjectNotFound, OwnershipLost, PreconditionFailed, PublicationBlocked, PublisherBusy,
+    RegistryConflict, StorageError, UnsettledWrite, UnsupportedCapability)
+from data_platform.publishing.guard import TERMINATION_CONFIRMED
+from data_platform.publishing.registry import PUBLISHED, REVOKED, SUPERSEDED
+from data_platform.publishing.storage import POINTER_CACHE, immutable_cache
+from data_platform.shared.sql_utils import split_statements
+from tests.publishing import support
+from tests.publishing.delta_support import GUARD, OBJECTS, REGISTRY, SCRIPT, DeltaError, DeltaHarness, FakeDelta
+from tests.publishing.support import RUN_A, RUN_B
+from tests.publishing.test_storage_guard_registry import INVALID_IDS, UNSAFE_KEYS, race, record, sid
+
+KEY = "data/current.json"
+JOBS = "data/v/gold_one/jobs.json"
+A, B = (f"gold_{run.replace('-', '')}" for run in (RUN_A, RUN_B))
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.spark, self.clock = FakeDelta(), support.FixedClock()
+        self.storage, self.registry, self.guard = da.open_delta_control(self.spark, self.clock)
+
+    def fault(self, kind, write=1):
+        self.spark.plan, self.spark.count = {write: kind}, 0
+
+    def create(self, key=JOBS, data=b"{}"):
+        return self.storage.create(key, data, cache_control=immutable_cache(60))
+
+    def swap(self, data, expected):
+        return self.storage.replace(KEY, data, expected_version=expected, cache_control=POINTER_CACHE)
+
+
+class SetupScript(Case):
+    def test_it_creates_exactly_three_unapplied_serializable_test_tables(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("-- PROPOSED - NOT APPLIED."))
+        statements = [re.sub(r"--[^\n]*", "", part).strip() for part in split_statements(text)]
+        created = [part for part in statements if part.startswith("CREATE TABLE IF NOT EXISTS joblens.test.")]
+        altered = [part for part in statements if part.startswith("ALTER TABLE joblens.test.")]
+        self.assertEqual((len(statements), len(created), len(altered)), (8, 3, 5))
+        self.assertEqual(set(self.spark.tables), {OBJECTS, REGISTRY, GUARD})
+        for part in created:
+            self.assertIn("'delta.isolationLevel' = 'Serializable'", part)
+        self.assertEqual(self.guard.inspect(), {"resource": "publisher", "generation": 0, "owner": None})
+
+    def test_gold_does_not_pin_the_tables(self):
+        self.assertFalse({f"joblens.test.{name}" for name in (OBJECTS, REGISTRY, GUARD)}
+                         & set(inputs.dependencies().values()))
+
+    def test_constraints_reject_damaged_rows(self):
+        self.create()
+        self.registry.create(record())
+        bad = {
+            OBJECTS: ("object_key = 'data/other.txt'", "object_key = 'data/v/x/Jobs.json'", "byte_count = 3",
+                      "content_sha256 = 'x'", "content = x'00'", "version = '1'", "content = NULL"),
+            REGISTRY: ("status = 'LIVE'", "channel = 'public'", "revision = 0", "expires_at = published_at",
+                       "write_token = 'x'"),
+            GUARD: ("resource = 'gold'", "generation = -1", "owner = 'a'", "holder = 'h'", "acquired_at = 1")}
+        for table, changes in bad.items():
+            for change in changes:
+                with self.subTest(table=table, change=change), self.assertRaises(sqlite3.IntegrityError):
+                    self.spark.run(f"UPDATE {table} SET {change}")
+
+    def test_the_adapter_and_the_constraint_accept_the_same_keys(self):
+        pattern = re.search(r"object_key RLIKE '([^']+)'", SCRIPT.read_text(encoding="utf-8"))[1]
+        for key in (*(key for key in UNSAFE_KEYS if type(key) is str), KEY, JOBS, "data/v/a/manifest.json",
+                    "data/v/-a/jobs.json", "data/v/a/b/c.json",
+                    f"data/v/{'a' * 64}/jobs.json", f"data/v/{'a' * 65}/jobs.json", "data/v/a/jobs.json\n"):
+            with self.subTest(key=ascii(key)):
+                # A trailing line break passes "$" but not the adapter.
+                self.assertEqual(bool(da._KEY.fullmatch(key)), bool(re.search(pattern, key)) and "\n" not in key)
+
+
+class Opening(Case):
+    def test_missing_or_not_serializable_tables_are_refused(self):
+        for name in (OBJECTS, REGISTRY, GUARD):
+            with self.subTest(missing=name):
+                spark = FakeDelta()
+                del spark.tables[name]
+                with self.assertRaises(StorageError):
+                    da.open_delta_control(spark)
+            with self.subTest(weak=name):
+                spark = FakeDelta()
+                spark.isolation[name] = "WriteSerializable"
+                with self.assertRaises(StorageError):
+                    da.open_delta_control(spark)
+
+    def test_a_production_environment_is_refused_before_any_statement(self):
+        from data_platform.shared import metadata_reader
+        for copy in (repository_settings, metadata_reader._settings):
+            spark = mock.Mock()
+            with mock.patch.object(copy, "ENVIRONMENT", "production"), self.assertRaises(StorageError):
+                da.open_delta_control(spark)
+            spark.sql.assert_not_called()
+
+    def test_an_open_safety_switch_stops_a_publication_but_never_a_takedown(self):
+        for name in ("ALLOW_PUBLICATION", "ALLOW_EXTERNAL_CALLS", "ALLOW_PUBLIC_METRICS"):
+            h = DeltaHarness(self, support.make_gold(RUN_A), support.make_gold(RUN_B), settled=False)
+            h.publisher.publish(RUN_A)
+            with self.subTest(switch=name), mock.patch.object(repository_settings, name, True):
+                control = da.open_delta_control(h.spark, h.clock)
+                publisher = h.new_publisher(storage=control.storage, registry=control.registry, guard=control.guard)
+                with self.assertRaises(PublicationBlocked):
+                    publisher.publish(RUN_B)
+                self.assertEqual(publisher.revoke(A, reason="legal takedown").status, REVOKED)
+                self.assertEqual(h.files(), {})
+
+    def test_opening_writes_nothing_and_the_test_channel_accepts_the_storage(self):
+        self.assertEqual(self.spark.count, 0)
+        capabilities = self.storage.capabilities
+        self.assertEqual((capabilities.visibility, capabilities.settled_writes, capabilities.purge),
+                         ("test", False, False))
+        self.assertEqual(list(environment_problems(support.settings(), Channel.TEST, capabilities)), [])
+        self.assertTrue(environment_problems(support.settings(), Channel.PUBLIC, capabilities))
+        with self.assertRaises(UnsupportedCapability):
+            self.storage.purge([KEY])
+
+
+class Storage(Case):
+    def test_objects_are_exact_bytes_with_write_unique_versions(self):
+        data = bytes(range(256)) * 3
+        first = self.create(data=data)
+        self.assertEqual(self.storage.read(JOBS), da.StoredObject(JOBS, data, first))
+        self.assertIs(type(self.storage.read(JOBS).data), bytes)
+        one = self.swap(b"same", None)
+        two = self.swap(b"same", one)
+        self.assertNotEqual(one, two)
+        with self.assertRaises(PreconditionFailed):  # equal bytes do not bring an old version back
+            self.swap(b"late", one)
+        row = self.spark.run(f"SELECT * FROM {OBJECTS} WHERE object_key = :key", key=KEY)[0]
+        self.assertEqual((row["cache_control"], row["byte_count"], row["updated_at"]),
+                         (POINTER_CACHE, 4, 1772334000250000))
+
+    def test_create_is_create_only_and_version_folders_never_change(self):
+        version = self.create(data=b"first")
+        for operation, failure in (
+                (lambda: self.create(data=b"first"), ObjectExists), (lambda: self.create(data=b"other"), ObjectExists),
+                (lambda: self.storage.replace(JOBS, b"x", expected_version=version, cache_control="x"), StorageError),
+                (lambda: self.storage.replace(JOBS, b"x", expected_version=None, cache_control="x"), StorageError)):
+            with self.assertRaises(failure):
+                operation()
+        self.swap(b"pointer", None)
+        with self.assertRaises(PreconditionFailed):
+            self.swap(b"again", None)
+        self.assertEqual(self.storage.read(JOBS).data, b"first")
+
+    def test_unsafe_keys_and_other_types_never_reach_a_statement(self):
+        before = len(self.spark.statements)
+        for key in (*UNSAFE_KEYS, None, b"data/current.json", 1):
+            if key == "data/v/COM1/jobs.json":
+                continue  # a Windows device name: refused as a local file, harmless as a row key
+            for operation in (lambda: self.create(key), lambda: self.storage.read(key),
+                              lambda: self.storage.replace(key, b"", expected_version=None, cache_control=""),
+                              lambda: self.storage.delete(key, expected_version="x")):
+                with self.subTest(key=ascii(key)), self.assertRaises(StorageError):
+                    operation()
+        for data in ("text", bytearray(b"x"), None):
+            with self.assertRaises(StorageError):
+                self.create(data=data)
+        self.assertEqual(len(self.spark.statements), before)
+
+    def test_create_race_has_exactly_one_winner(self):
+        results = race(8, lambda index: self.create(data=b"%d" % index))
+        self.assertEqual(sorted(kind == "ok" for kind, _ in results), [False] * 7 + [True])
+        self.assertEqual({kind for kind, _ in results} - {"ok"}, {ObjectExists})
+
+    def test_a_duplicated_key_is_an_error_not_a_guess(self):
+        self.create()
+        self.spark.run(f"INSERT INTO {OBJECTS} SELECT * FROM {OBJECTS}")
+        with self.assertRaises(StorageError):
+            self.storage.read(JOBS)
+
+
+class Conflicts(Case):
+    """Delta refused the statement: it has no effect, so the condition is judged again."""
+
+    def test_a_conflict_is_repeated_while_the_condition_still_holds(self):
+        self.fault("conflict")
+        version = self.create(KEY, b"1")
+        self.fault("conflict")
+        version = self.swap(b"2", version)
+        self.fault("conflict")
+        stored = self.registry.create(record())
+        self.fault("conflict")
+        stored = self.registry.update(replace(stored, error_code="NOTE"), expected_revision=1)
+        self.assertEqual((self.storage.read(KEY).data, self.registry.get(stored.snapshot_id)), (b"2", stored))
+        self.fault("conflict")
+        self.storage.delete(KEY, expected_version=version)
+        with self.assertRaises(ObjectNotFound):
+            self.storage.read(KEY)
+
+    def lose_to(self, rival, failure=DeltaError("DELTA_CONCURRENT_APPEND")):
+        """`rival` commits right before the first write of the caller. Then Delta refuses that
+        write, or runs it (failure None): it finds its condition no longer true."""
+        real, done = self.spark.sql, []
+
+        def sql(text, args=None):
+            if not text.startswith(("SELECT", "DESCRIBE")) and not done:
+                done.append(text)
+                rival()
+                if failure:
+                    raise failure
+            return real(text, args)
+        return mock.patch.object(self.spark, "sql", sql)
+
+    def test_a_lost_race_is_the_matching_refusal_and_keeps_the_winner(self):
+        for failure in (DeltaError("DELTA_CONCURRENT_APPEND.WITHOUT_HINT"), None):
+            with self.subTest(refused=failure is not None):
+                self.setUp()
+                other = da.open_delta_control(self.spark, self.clock)
+
+                def lost(rival, refusal, operation):
+                    with self.lose_to(rival, failure), self.assertRaises(refusal) as caught:
+                        operation()
+                    return str(caught.exception)
+
+                lost(lambda: other.storage.create(JOBS, b"theirs", cache_control="x"), ObjectExists,
+                     lambda: self.create(data=b"ours"))
+                self.assertEqual(self.storage.read(JOBS).data, b"theirs")
+                version = self.swap(b"1", None)
+                lost(lambda: other.storage.replace(KEY, b"theirs", expected_version=version, cache_control="x"),
+                     PreconditionFailed, lambda: self.swap(b"ours", version))
+                version = self.storage.read(KEY).version
+                lost(lambda: other.storage.replace(KEY, b"newer", expected_version=version, cache_control="x"),
+                     PreconditionFailed, lambda: self.storage.delete(KEY, expected_version=version))
+                self.assertEqual(self.storage.read(KEY).data, b"newer")
+                lost(lambda: other.registry.create(record(record_count=1)), RegistryConflict,
+                     lambda: self.registry.create(record()))
+                stored = self.registry.get(record().snapshot_id)
+                self.assertEqual(stored.record_count, 1)
+                lost(lambda: other.registry.update(replace(stored, error_code="THEIRS"), expected_revision=1),
+                     RegistryConflict, lambda: self.registry.update(replace(stored, error_code="OURS"),
+                                                                    expected_revision=1))
+                self.assertEqual(self.registry.get(stored.snapshot_id).error_code, "THEIRS")
+                self.assertIn("theirs", lost(lambda: other.guard.acquire("theirs"), PublisherBusy,
+                                             lambda: self.guard.acquire("ours")))
+                self.assertEqual(self.guard.inspect()["owner"]["holder"], "theirs")
+
+    def test_a_release_never_frees_a_later_owner(self):
+        claim, other = self.guard.acquire("ours"), da.open_delta_control(self.spark, self.clock)
+
+        def rival():
+            other.guard.force_release(generation=claim.generation, token=claim.token, holder=claim.holder,
+                                      confirmation=TERMINATION_CONFIRMED)
+            other.guard.acquire("theirs")
+        with self.lose_to(rival, None):
+            self.guard.release(claim)
+        self.assertEqual(self.guard.inspect()["owner"]["holder"], "theirs")
+
+    def test_two_deletes_of_one_version(self):
+        version = self.create()
+        other = da.open_delta_control(self.spark, self.clock)
+        with self.lose_to(lambda: other.storage.delete(JOBS, expected_version=version)), \
+                self.assertRaises(ObjectNotFound):
+            self.storage.delete(JOBS, expected_version=version)
+
+    def test_endless_conflicts_stop(self):
+        self.spark.plan = {number: "conflict" for number in range(1, 99)}
+        for operation in (self.create, lambda: self.registry.create(record())):
+            self.spark.count = 0
+            with self.assertRaises(StorageError):
+                operation()
+            self.assertEqual(self.spark.count, da.ATTEMPTS)
+        self.spark.count = 0
+        with self.assertRaises(PublisherBusy):
+            self.guard.acquire("publish")
+        self.assertEqual(self.spark.count, 1)  # a publisher never waits for the guard
+
+    def test_only_exact_conflict_conditions_count(self):
+        self.assertEqual(len(da.CONFLICTS), 11)
+        for condition in ("DELTA_CONCURRENT", "DELTA_CONCURRENT_APPEND_X", "DELTA_CONCURRENT_APPEND.OTHER",
+                          "delta_concurrent_append", "", None, 5):
+            spark = mock.Mock()
+            spark.sql.side_effect = type("E", (Exception,), {"getCondition": lambda self: condition})()
+            self.storage._spark = spark
+            with self.subTest(condition=condition), self.assertRaises(StorageError):
+                self.storage._write("UPDATE")
+
+
+    def test_a_conflict_named_only_in_the_message_stays_unknown(self):
+        """Local PySpark raises a Java error like this one. The adapter never parses text."""
+        class JavaError(Exception):
+            pass
+        for failure in (JavaError("[DELTA_CONCURRENT_APPEND.WITHOUT_HINT] Transaction conflict detected"),
+                        type("Broken", (Exception,), {"getCondition": "DELTA_CONCURRENT_APPEND"})()):
+            with mock.patch.object(self.spark, "sql", side_effect=failure), self.assertRaises(StorageError) as caught:
+                self.storage._write("UPDATE x")
+            self.assertNotIn("DELTA", str(caught.exception))
+
+
+class LostAnswers(Case):
+    """Any other failure: the statement may or may not have taken effect. Never repeated."""
+
+    def test_storage_and_registry_writes_fail_once_and_leak_nothing(self):
+        version = self.swap(b"1", None)
+        stored = self.registry.create(record())
+        operations = {
+            "create": lambda: self.create(), "replace": lambda: self.swap(b"2", version),
+            "delete": lambda: self.storage.delete(KEY, expected_version=version),
+            "registry create": lambda: self.registry.create(record(sid(5))),
+            "registry update": lambda: self.registry.update(replace(stored, error_code="X"), expected_revision=1)}
+        for name, operation in operations.items():
+            with self.subTest(operation=name):
+                self.fault("before")
+                with self.assertRaises(StorageError) as caught:
+                    operation()
+                self.assertEqual(self.spark.count, 1)
+                text = "".join(traceback.format_exception(caught.exception))
+                self.assertNotIn("secret", text)  # the driver's message can quote parameters
+
+    def test_a_read_that_fails_is_an_error_and_not_an_absent_object(self):
+        self.spark.before = mock.Mock(side_effect=RuntimeError("secret"))
+        for operation, failure in (
+                (lambda: self.storage.read(KEY), StorageError), (lambda: self.registry.get(sid(1)), RegistryConflict),
+                (self.registry.list, RegistryConflict), (self.guard.inspect, StorageError),
+                (lambda: self.guard.acquire("publish"), StorageError)):
+            with self.assertRaises(failure) as caught:
+                operation()
+            self.assertNotIn("secret", "".join(traceback.format_exception(caught.exception)))
+
+    def test_guard_resolves_a_lost_answer_by_looking(self):
+        self.fault("after")
+        claim = self.guard.acquire("publish")
+        self.guard.check(claim)
+        self.fault("after")
+        self.guard.release(claim)
+        self.assertEqual(self.guard.inspect(), {"resource": "publisher", "generation": 1, "owner": None})
+        self.fault("before")
+        with self.assertRaises(StorageError):
+            self.guard.acquire("publish")
+        self.assertIsNone(self.guard.inspect()["owner"])
+        self.fault(None)
+        claim = self.guard.acquire("publish")
+        self.fault("before")
+        with self.assertRaises(StorageError):
+            self.guard.release(claim)
+        self.guard.check(claim)  # still owned: nobody else may start
+
+    def test_a_lost_acquisition_is_busy_when_someone_else_visibly_owns_the_guard(self):
+        other = da.open_delta_control(self.spark, self.clock)
+        real, done = self.spark.sql, []
+
+        def sql(text, args=None):
+            if text.startswith("UPDATE") and not done:
+                done.append(text)
+                other.guard.acquire("theirs")
+                raise DeltaError()  # unknown, but the generation has moved: it can no longer land
+            return real(text, args)
+        with mock.patch.object(self.spark, "sql", sql), self.assertRaisesRegex(PublisherBusy, "theirs"):
+            self.guard.acquire("ours")
+
+    def test_pyspark_does_not_log_a_failed_statement(self):
+        try:
+            from pyspark.logger import PySparkLogger
+        except ImportError:
+            self.skipTest("pyspark is not installed")
+        logger = PySparkLogger.getLogger("SQLQueryContextLogger")
+
+        def fail(text, args=None):
+            logger.error("secret")
+            raise DeltaError()
+        with mock.patch.object(self.spark, "sql", fail), mock.patch.object(logger, "handle") as handle:
+            for operation in (lambda: self.storage.read(KEY), lambda: self.storage._write("UPDATE x")):
+                with self.assertRaises(StorageError):
+                    operation()
+            handle.assert_not_called()
+            logger.error("outside")
+            handle.assert_called_once()  # only the adapter's own calls are silent
+
+    def test_a_denied_live_snapshot_is_withdrawn_although_the_registry_cannot_be_listed(self):
+        h = DeltaHarness(self, support.make_gold(RUN_A), support.make_gold(RUN_B), settled=False)
+        h.publisher.publish(RUN_A)
+        h.clock.advance(minutes=5)
+        h.publisher.publish(RUN_B)
+        h.authority.revoke("test_publisher", "PUBLIC_LISTINGS")
+        real, seen = h.spark.sql, []
+
+        def sql(text, args=None):
+            if "WHERE 1 = 1" in text:
+                seen.append(text)
+                if len(seen) == 2:  # after the reconciliation, in the sweep
+                    raise DeltaError()
+            return real(text, args)
+        with mock.patch.object(h.spark, "sql", sql), self.assertRaises(RegistryConflict):
+            h.publisher.enforce()
+        self.assertIsNone(h.pointer())
+        self.assertEqual(h.record(B).status, REVOKED)
+        h.publisher.enforce()
+        self.assertEqual((h.record(A).status, h.files()), (REVOKED, {}))
+
+    def test_an_unknown_change_of_a_live_pointer_keeps_the_guard(self):
+        for name, (live, operation) in KilledPublisher.OPERATIONS.items():
+            if not live:
+                continue
+            clean = KilledPublisher.world(self, live)
+            clean.spark.statements.clear()
+            operation(clean)
+            writes = [text for text in clean.spark.statements if not text.startswith("SELECT")]
+            pointer = [number for number, text in enumerate(writes, 1)
+                       if OBJECTS in text and text.startswith("UPDATE")] or [
+                next(number for number, text in enumerate(writes, 1) if text.startswith("DELETE"))]
+            for fault in ("before", "after"):
+                h = KilledPublisher.world(self, live)
+                h.spark.plan = {pointer[0]: fault}
+                with self.subTest(operation=name, fault=fault):
+                    if fault == "after":  # it landed, and the publisher sees that
+                        operation(h)
+                        self.assertEqual(h.files(), clean.files())
+                    else:
+                        with self.assertRaises(UnsettledWrite):
+                            operation(h)
+                        self.assertIsNotNone(h.guard.inspect()["owner"])
+
+    def test_an_unknown_pointer_or_artifact_write_keeps_the_guard(self):
+        clean = DeltaHarness(self, settled=False)
+        clean.publisher.publish(RUN_A)
+        texts = [text for text in clean.spark.statements if not text.startswith("SELECT")]
+        for number, text in enumerate(texts, 1):
+            if OBJECTS not in text:
+                continue
+            h = DeltaHarness(self, settled=False)
+            h.spark.plan = {number: "before"}
+            with self.subTest(statement=number), self.assertRaises(UnsettledWrite):
+                h.publisher.publish(RUN_A)
+            owner = h.guard.inspect()
+            self.assertEqual(owner["owner"]["holder"], f"publish:{A}")
+            with self.assertRaises(PublisherBusy):
+                h.publisher.enforce()
+            h.guard.force_release(generation=owner["generation"], token=owner["owner"]["token"],
+                                  holder=owner["owner"]["holder"], confirmation=TERMINATION_CONFIRMED)
+            self.assertEqual(h.publisher.publish(RUN_A).status, PUBLISHED)
+            landed = DeltaHarness(self, settled=False)
+            landed.spark.plan = {number: "after"}
+            self.assertEqual(landed.publisher.publish(RUN_A).status, PUBLISHED)  # seen on readback
+            self.assertEqual(landed.files(), clean.files())
+
+
+class Registry(Case):
+    def test_damaged_rows_are_refused_as_corrupt(self):
+        stored = self.registry.create(record())
+        good = self.spark.run(f"SELECT * FROM {REGISTRY}")[0]
+        body = good["record_json"]
+        damage = {"not json": ("record_json", "{"), "empty": ("record_json", ""),
+                  "another id inside": ("record_json", body.replace(stored.snapshot_id, sid(9))),
+                  "status inside": ("record_json", body.replace('"status":"VALIDATING"', '"status":"PUBLISHED"')),
+                  "unknown field": ("record_json", body[:-1] + ',"zz":1}'), "status column": ("status", "PUBLISHED"),
+                  "revision column": ("revision", 7), "expiry column": ("expires_at", good["expires_at"] + 1),
+                  "run column": ("run_id", "other")}
+        for label, (column, value) in damage.items():
+            self.spark.run(f"UPDATE {REGISTRY} SET {column} = :value", value=value)
+            for operation in (lambda: self.registry.get(stored.snapshot_id), self.registry.list,
+                              lambda: self.registry.update(stored, expected_revision=1)):
+                with self.subTest(damage=label), self.assertRaises(RegistryConflict):
+                    operation()
+            self.spark.run(f"UPDATE {REGISTRY} SET {column} = :value", value=good[column])
+        self.assertEqual(self.registry.list(), (stored,))
+
+    def test_invalid_ids_never_reach_a_statement(self):
+        before = len(self.spark.statements)
+        for bad in INVALID_IDS:
+            if type(bad) is str and bad.isalnum() and bad.isascii() and len(bad) <= 64:
+                continue  # Windows device names: refused as local files, harmless as row keys
+            for operation in (lambda: self.registry.get(bad), lambda: self.registry.create(record(bad)),
+                              lambda: self.registry.update(record(bad), expected_revision=1)):
+                with self.subTest(snapshot_id=ascii(bad)), self.assertRaises(RegistryConflict):
+                    operation()
+        self.assertEqual(len(self.spark.statements), before)
+
+    def test_list_is_sorted_and_an_unstorable_value_writes_nothing(self):
+        for name in ("b", "B", "a-1", "a"):
+            self.registry.create(record(name))
+        self.assertEqual([item.snapshot_id for item in self.registry.list()], ["B", "a", "a-1", "b"])
+        count = self.spark.count
+        with self.assertRaises(RegistryConflict):
+            self.registry.create(record("c", total_bytes=1.5))
+        with self.assertRaises(RegistryConflict):
+            self.registry.create(record("c", expires_at="tomorrow"))
+        self.assertEqual(self.spark.count, count)
+
+
+class Guard(Case):
+    def test_missing_doubled_or_damaged_state_fails_closed_and_is_never_recreated(self):
+        damage = (f"DELETE FROM {GUARD}", f"INSERT INTO {GUARD} SELECT * FROM {GUARD}")
+        for text in damage:
+            spark = FakeDelta()
+            guard = da.DeltaPublisherGuard(spark, self.clock)
+            spark.run(text)
+            for operation in (guard.inspect, lambda: guard.acquire("publish")):
+                with self.subTest(damage=text), self.assertRaises(OwnershipLost):
+                    operation()
+            self.assertEqual(spark.count, 0)
+
+    def test_it_is_not_the_gold_guard(self):
+        claim = self.guard.acquire("publish")
+        self.assertTrue(all("gold_writer_guard" not in text for text in self.spark.statements))
+        self.guard.release(claim)
+
+
+class Killed(BaseException):
+    """The process is gone: this statement and every later one never return."""
+
+
+class KilledPublisher(unittest.TestCase):
+    """The connection dies before or right after each statement of each operation."""
+
+    OPERATIONS = {
+        "first publication": (0, lambda h: h.publisher.publish(RUN_A)),
+        "next publication": (1, lambda h: h.publisher.publish(RUN_B)),
+        "rollback": (2, lambda h: h.publisher.rollback(A, reason="bad build")),
+        "revocation of the live snapshot": (2, lambda h: h.publisher.revoke(B, reason="legal takedown"))}
+    STATUS = {"first publication": {A: PUBLISHED}, "next publication": {A: SUPERSEDED, B: PUBLISHED},
+              "rollback": {A: PUBLISHED, B: SUPERSEDED},
+              "revocation of the live snapshot": {A: SUPERSEDED, B: REVOKED}}
+
+    def world(self, live):
+        h = DeltaHarness(self, support.make_gold(RUN_A), support.make_gold(RUN_B), settled=False)
+        for run in (RUN_A, RUN_B)[:live]:
+            h.publisher.publish(run)
+            h.clock.advance(minutes=5)
+        h.spark.count = 0
+        return h
+
+    def kill(self, h, number, after):
+        real, dead = h.spark.sql, []
+
+        def sql(text, args=None):
+            write = not text.startswith(("SELECT", "DESCRIBE"))
+            if dead:
+                raise Killed()
+            if write and h.spark.count + 1 == number:
+                dead.append(True)
+                if after:
+                    real(text, args)
+                raise Killed()
+            return real(text, args)
+        return mock.patch.object(h.spark, "sql", sql)
+
+    def test_every_statement_can_be_the_last_one(self):
+        cases = 0
+        for name, (live, operation) in self.OPERATIONS.items():
+            clean = self.world(live)
+            operation(clean)
+            total = clean.spark.count
+            self.assertGreater(total, 5)
+            expected = clean.files(), self.STATUS[name]
+            self.assertEqual({item.snapshot_id: item.status for item in clean.registry.list()}, expected[1])
+            for number in range(1, total + 1):
+                for after in (False, True):
+                    cases += 1
+                    with self.subTest(operation=name, statement=number, after=after):
+                        h = self.world(live)
+                        before = h.pointer()
+                        with self.kill(h, number, after), self.assertRaises(Killed):
+                            operation(h)
+                        self.assertIn(h.pointer(), (before, clean.pointer()))  # never anything in between
+                        state = h.guard.inspect()
+                        if state["owner"]:
+                            with self.assertRaises(PublisherBusy):
+                                h.publisher.reconcile()
+                            h.guard.force_release(generation=state["generation"], token=state["owner"]["token"],
+                                                  holder=state["owner"]["holder"], confirmation=TERMINATION_CONFIRMED)
+                        h.publisher.reconcile()
+                        found = {item.snapshot_id: item.status for item in h.registry.list()}
+                        if found != expected[1]:
+                            operation(h)  # not decided before the kill: simply run it again
+                        self.assertEqual({item.snapshot_id: item.status for item in h.registry.list()}, expected[1])
+                        self.assertEqual(h.files(), expected[0])
+                        self.assertIsNone(h.guard.inspect()["owner"])
+        self.assertGreaterEqual(cases, 70)
+
+
+class WholePublication(unittest.TestCase):
+    def test_private_values_stay_out_of_the_object_table(self):
+        h = DeltaHarness(self, settled=False)
+        h.publisher.publish(RUN_A)
+        stored = b"".join(h.files().values())
+        self.assertNotIn(b"synthetic-fixture-evidence", stored)
+        self.assertNotIn(RUN_A.encode(), stored)
+        self.assertIn("synthetic-fixture-evidence", h.spark.run(f"SELECT record_json FROM {REGISTRY}")[0][0])
+
+    def test_a_failed_next_publication_leaves_the_previous_snapshot_live(self):
+        h = DeltaHarness(self, support.make_gold(RUN_A), support.make_gold(RUN_B), settled=False,
+                         ttl=timedelta(hours=30))
+        h.publisher.publish(RUN_A)
+        live = h.pointer()
+        h.clock.advance(hours=24)
+        h.gold.ready[RUN_B] = False
+        with self.assertRaises(Exception):
+            h.publisher.publish(RUN_B)
+        self.assertEqual(h.pointer(), live)
+        self.assertEqual((h.record(A).status, h.registry.get(B)), (PUBLISHED, None))
+        self.assertIsNone(h.guard.inspect()["owner"])
+
+
+if __name__ == "__main__":
+    unittest.main()
