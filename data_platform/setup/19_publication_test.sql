@@ -40,8 +40,10 @@ AS SELECT 'publisher' AS resource, CAST(0 AS BIGINT) AS generation,
           CAST(NULL AS TIMESTAMP) AS acquired_at;
 
 -- Constraints. A CHECK holds only when it is true, so NULL is always handled explicitly.
+-- "$" also matches before a final line break. LIKE compares the whole text and closes that gap.
 ALTER TABLE joblens.test.metadata_publication_objects ADD CONSTRAINT valid_publication_object CHECK (
   object_key RLIKE '^data/(current|v/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/[a-z]{1,32})[.]json$'
+  AND object_key LIKE '%.json'
   AND version RLIKE '^[0-9a-f]{32}$');
 
 ALTER TABLE joblens.test.metadata_publication_objects ADD CONSTRAINT valid_publication_content CHECK (
