@@ -8,8 +8,9 @@
 * Target schema must be `joblens.test` exactly. Any other schema is refused.
 * Safety switches must all remain closed (`ENVIRONMENT == "test"`, `ALLOW_PUBLICATION == False`, `ALLOW_EXTERNAL_CALLS == False`, `ALLOW_PUBLIC_METRICS == False`, `APPROVED_TEST_CALLS_REMAINING == 0`).
 * Explicit CLI profile argument (`-p <profile>`) and campaign-bound approval text (`APPROVE_PHASE_9_TEST_ONLY:<campaign_id>`) are required.
+* Package A base commit integrated in this branch: `b237927a62321c6049817aef34405398b8576741` (supersedes `bcd874addc4b69a612147e5f372c938879e0c44c`).
 * Script digests verified before execution (LF-normalized SHA-256):
-  * `19_publication_test.sql`: `5868d0f97d01150a669063f372e7963bb7ec93ff77c869ffb0a8c0bdc11d36b6`
+  * `19_publication_test.sql`: `8ecb07a0524af65a220593959762d2b8941693e5fad76dbdc226041402582b6f`
   * `20_operational_health_test.sql`: `147ed9eb051ad0f55565aef162389ac5371288d9bfb3c2aacf78899ef00444d3`
 * **Never overwrite a receipt.** A failed or blocked step writes its receipt and halts the campaign immediately.
 * **No secrets in receipts.** Receipts exclude evidence references, tokens, email addresses, URLs, raw driver errors, and posting content.
@@ -36,7 +37,7 @@ Verify `driver.validate_start(config)` succeeds before running any step.
 | 1 | `preflight` | 3 min | Verify isolation, safety switches, script digests, existing `joblens.test` tables, and 21 production target baselines | All safety checks pass; 21 production targets recorded (12 empty, 9 absent) | Any open switch, dirty repo, digest mismatch, or unexpected production row | Nothing (read-only) |
 | 2 | `apply_scripts` | 3 min | Apply reviewed scripts 19 and 20 to `joblens.test` only | 3 `Serializable` publication tables (5 constraints, guard free at gen 0) + operational health table and volume | Digest mismatch, SQL error, missing constraint, or non-`Serializable` table | `metadata_publication_objects`, `metadata_publication_registry`, `metadata_publisher_guard`, `metadata_operational_health`, volume `operational_health` |
 | 3 | `probes_provision` | 3 min | `probes.provision(spark, campaign)` | Campaign tables `joblens.test.pub9_<campaign>_*` created with exact constraints `[2, 1, 2]` and guard gen 0 | Any missing constraint, wrong isolation level, or shared table touched | 5 campaign probe tables (`publication_objects`, `publication_registry`, `publisher_guard`, `barrier`, `guard_damage`) |
-| 4 | `probes_compatibility` | 5 min | `probes.compatibility(spark, campaign)` | All statements of all 3 adapters, 2,000,000-byte payload round-trip, deterministic delete-after-replace (`PreconditionFailed`), every constraint accepted/rejected, missing/duplicate guard row checks (`OwnershipLost`) pass | Any failed assertion, accepted invalid row, or parameter leakage in logs | Compatibility rows inside campaign probe tables only |
+| 4 | `probes_compatibility` | 5 min | `probes.compatibility(spark, campaign)` | All statements of all 3 adapters, 2,000,000-byte payload round-trip, deterministic delete-after-replace (`PreconditionFailed`), every constraint accepted/rejected including valid keys and all 6 trailing line-break rejections (`\n`, `\r`, `\r\n`, U+0085, U+2028, U+2029), missing/duplicate guard row checks (`OwnershipLost`) pass | Any failed assertion, accepted invalid row, or parameter leakage in logs | Compatibility rows inside campaign probe tables only |
 | 5 | `probes_contention` | 20 min | Run 6 races × 3 rounds = 18 races, **strictly one at a time** (`arm` → 2 independent sessions `contend` → `judge`): `create_object`, `replace_pointer`, `delete_vs_replace`, `create_record`, `update_revision`, `acquire_guard` | Exactly 1 winner and 1 effect per race; losing delete reports `PreconditionFailed` and preserves replaced object; exact conflict names recorded | Any 0-winner/2-winner result, wrong effect, pre-armed target, outage, or **unlisted Delta conflict name** | Race rows and barrier markers inside campaign probe tables only |
 | 6 | `night_one` | 25 min | Run complete nightly job with durable test publication | Snapshot `S1` is `PUBLISHED`, pointer `data/current.json` points to `S1`, guard free, 6/6 tasks succeed | Task failure, held guard, unreadable pointer, or unexpected schema mutation | `S1` object/registry rows and execution record in `joblens.test` |
 | 7 | `night_two` | 25 min | Run second complete nightly job with durable test publication | Snapshot `S2` is `PUBLISHED`, `S1` is `SUPERSEDED`, pointer moved to `S2`, guard free | Task failure, stale pointer, or `S1` deleted unexpectedly | `S2` live, `S1` superseded in `joblens.test` |
@@ -67,10 +68,11 @@ verdict = probes.judge(spark, armed, [out_a, out_b])          # records __JUDGED
 1. Exact Delta conflict condition names returned via `getCondition()` on Databricks Serverless for all 6 race kinds.
 2. Whether Spark Connect supports named parameters, `BINARY` round-trip, and `2,000,000`-byte payloads cleanly in this workspace.
 3. Whether a dropped Spark Connect statement can still land after client error (`settled_writes=False`).
-4. Whether PySpark writes zero bound statement parameters to the Databricks job log under `_unlogged()`.
-5. Whether `20_operational_health_test.sql` and real Jobs/Files API checks behave as modeled without starting compute.
-6. Actual night duration, statement counts, and Free Edition quota consumption with durable publication enabled.
-7. Whether automatic cross-run takeover succeeds when Query History attributes every statement to the cancelled job run.
+4. Whether PySpark writes zero bound statement parameters to the Databricks job log under `_unlogged()` (including concurrent threads).
+5. Whether Databricks/Photon enforces `valid_publication_object` (including `LIKE '%.json'` under default `UTF8_BINARY` collation) to reject all 6 trailing line breaks. **Deferred note:** replacing `$` in `RLIKE` with an explicit end-of-input anchor / regex hardening is recorded as a deferred finding, not an authorization to alter script 19 here.
+6. Whether `20_operational_health_test.sql` and real Jobs/Files API checks behave as modeled without starting compute.
+7. Actual night duration, statement counts, and Free Edition quota consumption with durable publication enabled.
+8. Whether automatic cross-run takeover succeeds when Query History attributes every statement to the cancelled job run.
 
 ## Exit and handoff
 

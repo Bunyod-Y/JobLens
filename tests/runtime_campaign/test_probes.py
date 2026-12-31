@@ -15,7 +15,7 @@ from data_platform.publishing.errors import (
     RegistryConflict,
     StorageError,
 )
-from tests.publishing.delta_support import DeltaError, FakeDelta
+from tests.publishing.delta_support import DeltaError, FakeDelta, rlike
 from tests.publishing_runtime import probes
 
 READY = probes.ready
@@ -37,8 +37,7 @@ class CampaignFakeDelta(FakeDelta):
             self.db.create_function(name, 1, lambda value: value)
         self.db.create_function("unbase64", 1, b64decode)
         self.db.create_function("sha2", 2, lambda data, bits: sha256(data).hexdigest())
-        self.db.create_function("regexp", 2, lambda pattern, value: value is not None and
-                                re.search(pattern, value) is not None)
+        self.db.create_function("regexp", 2, rlike)
         self.tables, self.statements, self.before = {}, [], None
         self.isolation = {}
         self.plan, self.count = {}, 0
@@ -137,11 +136,31 @@ class CompatibilityAndGuardDamage(ProbeCase):
     def test_all_compatibility_checks_pass(self):
         integrity = lambda exc: isinstance(exc, sqlite3.IntegrityError)
         passed = probes.compatibility(self.spark, self.campaign, violation=integrity)
-        self.assertGreaterEqual(len(passed), 35)
+        self.assertGreaterEqual(len(passed), 50)
         self.assertIn("2,000,000-byte payload round-trips with exact length and digest", passed)
         self.assertIn("losing delete after replace reports PreconditionFailed and preserves new object", passed)
         self.assertIn("missing guard row raises OwnershipLost on acquire", passed)
         self.assertIn("duplicate guard rows raise OwnershipLost on acquire", passed)
+        for valid_key in ("data/current.json", f"data/v/compat_{self.campaign[:8]}/jobs.json"):
+            self.assertIn(f"adapter accepts valid key {valid_key}", passed)
+            for term in probes.TRAILING_LINE_BREAKS:
+                self.assertIn(f"publication_objects rejects {valid_key} with trailing {term!r}", passed)
+
+    def test_weak_object_key_constraint_without_like_is_caught(self):
+        integrity = lambda exc: isinstance(exc, sqlite3.IntegrityError)
+        orig_reviewed = probes.reviewed
+
+        def weakened(name):
+            stmts = orig_reviewed(name)
+            if name == "19_publication_test.sql":
+                return [s.replace("AND object_key LIKE '%.json'", "") for s in stmts]
+            return stmts
+
+        weak_spark, weak_campaign = CampaignFakeDelta(), probes.allocate()
+        with mock.patch.object(probes, "reviewed", side_effect=weakened):
+            probes.provision(weak_spark, weak_campaign)
+        with self.assertRaisesRegex(ValueError, "accepted .* trailing"):
+            probes.compatibility(weak_spark, weak_campaign, violation=integrity)
 
     def test_non_constraint_error_fails_compatibility(self):
         with self.assertRaises(ValueError):

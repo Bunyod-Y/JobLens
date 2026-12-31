@@ -34,12 +34,14 @@ from data_platform.shared.sql_utils import split_statements
 
 SETUP = Path(__file__).resolve().parents[2] / "data_platform" / "setup"
 REVIEWED = {
-    "19_publication_test.sql": "5868d0f97d01150a669063f372e7963bb7ec93ff77c869ffb0a8c0bdc11d36b6",
+    "19_publication_test.sql": "8ecb07a0524af65a220593959762d2b8941693e5fad76dbdc226041402582b6f",
 }
 # Verified automatically when Package B (monitoring) is integrated alongside Package A.
 OPTIONAL_REVIEWED = {
     "20_operational_health_test.sql": "147ed9eb051ad0f55565aef162389ac5371288d9bfb3c2aacf78899ef00444d3",
 }
+# Six line terminators before which Java's regex "$" still matches (spark RLIKE rule).
+TRAILING_LINE_BREAKS = ("\n", "\r", "\r\n", "\u0085", "\u2028", "\u2029")
 OWN = ("publication_objects", "publication_registry", "publisher_guard")
 AUX = ("barrier", "guard_damage")
 EXPECTED_CONSTRAINTS = {
@@ -476,6 +478,30 @@ def compatibility(spark, campaign, violation=violates):
                 check(f"{key} rejects {change}", violation(exc))
             else:
                 require(False, f"{key} accepted {change}")
+    # Object-key constraint: valid keys accepted, all six trailing line breaks rejected by adapter and SQL.
+    obj_table = name_of(campaign, "publication_objects")
+    ptr_key = "data/current.json"
+    ptr_ver = storage.replace(ptr_key, b'{"k":1}', expected_version=None, cache_control=POINTER_CACHE)
+    try:
+        for valid_key in (ptr_key, obj_key):
+            check(f"adapter accepts valid key {valid_key}", bool(da._KEY.fullmatch(valid_key)))
+            for term in TRAILING_LINE_BREAKS:
+                bad_key = valid_key + term
+                label = repr(term)
+                check(f"adapter rejects {valid_key} with trailing {label}",
+                      not da._KEY.fullmatch(bad_key))
+                try:
+                    spark.sql(
+                        f"UPDATE {obj_table} SET object_key = :bad WHERE object_key = :cur",
+                        args={"bad": bad_key, "cur": valid_key},
+                    ).collect()
+                except Exception as exc:
+                    check(f"publication_objects rejects {valid_key} with trailing {label}", violation(exc))
+                else:
+                    require(False, f"publication_objects accepted {valid_key!r} with trailing {label}")
+    finally:
+        if storage._version(ptr_key) == ptr_ver:
+            storage.delete(ptr_key, expected_version=ptr_ver)
     check("rejected constraint updates changed nothing",
           storage.read(obj_key).data == b'{"a":1}'
           and registry.get(snap_id) == updated
