@@ -1,5 +1,7 @@
 """Fail-closed Delta input capture and synthetic authorization."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 
 from pyspark.sql import functions as F
 
@@ -141,15 +143,40 @@ def upstream(frames, spec):
             "bronze_end_us": bronze.end_us, "silver_end_us": silver.end_us}
 
 
+def _sweep(spark, read):
+    """One fresh inventory. Join every in-flight read before returning or raising."""
+    tables = dependencies()
+    lock = Lock()
+    failure = None
+
+    def fetch(name):
+        nonlocal failure
+        with lock:
+            if failure is not None:
+                return  # skip queued work once this sweep is unusable
+        try:
+            return read(spark, name)
+        except Exception as exc:
+            # map yields in input order, which need not be the order of failures.
+            with lock:
+                if failure is None:
+                    failure = exc
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = dict(zip(tables, pool.map(fetch, tables.values()), strict=True))
+    if failure is not None:
+        raise failure
+    return results
+
+
 def versions(spark):
-    return {key: spark.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first().version
-            for key, name in dependencies().items()}
+    return _sweep(spark, lambda session, name:
+                  session.sql(f"DESCRIBE HISTORY {name} LIMIT 1").first().version)
 
 
 def identities(spark):
     # Replacement of a table can reuse version numbers under the same name.
-    return {key: spark.sql(f"DESCRIBE DETAIL {name}").first().id
-            for key, name in dependencies().items()}
+    return _sweep(spark, lambda session, name: session.sql(f"DESCRIBE DETAIL {name}").first().id)
 
 
 def read_pins(spark, pins):
