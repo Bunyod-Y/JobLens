@@ -1,8 +1,10 @@
 """Run the actual checks against synthetic reads, evaluating their literal SQL rows."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from datetime import datetime
 import re
 import sqlite3
+from threading import Event
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -14,29 +16,40 @@ from data_platform.quality import bronze_checks as bronze, silver_checks as silv
 class Session:
     """Evaluate the projection, then apply the actual matched-column list by key."""
     def __init__(self):
-        self.db = sqlite3.connect(":memory:")
+        self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.create_function("concat", -1, lambda *parts: "".join(parts))
         for name in ("timestamp", "timestamp_micros"):
             self.db.create_function(name, 1, lambda value: value)
         self.rows = {}
         self.views = []
+        self.active = {}
+        self.drops = []
+        self.catalog = Mock(dropTempView=Mock(side_effect=self.drop))
         self.merges = []
         self.reads = []
         self.bad = 0
         self.fail_write = False
 
+    def drop(self, name):
+        self.drops.append(name)
+        del self.active[name]
+
     def sql(self, sql):
         if sql.startswith("SELECT concat("):
             source = [dict(row) for row in self.db.execute(sql)]
             def register(name):
+                if name in self.active:
+                    raise ValueError("view already exists")
+                self.active[name] = source
                 self.views.append((name, source))
-            return Mock(createOrReplaceTempView=register)
+            return Mock(createTempView=register)
         if sql.startswith("MERGE"):
             self.merges.append(sql)
             if self.fail_write:
                 raise IOError("merge refused")
-            view, rows = self.views[-1]
+            view = re.search(r"USING (\w+) AS src", sql)[1]
+            rows = self.active[view]
             assert f"USING {view} AS src ON tgt.quality_result_id = src.quality_result_id " in sql
             assert sql.endswith("WHEN NOT MATCHED THEN INSERT *")
             updates = re.findall(r"(\w+) = src\.\1\b", sql.split("UPDATE SET")[1])
@@ -72,8 +85,7 @@ def session(module):
         yield fake
 
 
-def checks(module, direct=False, skipped=False):
-    run = "synthetic"
+def checks(module, direct=False, skipped=False, run="synthetic"):
     keys = None if skipped else MagicMock()
     if keys is not None:
         keys.isEmpty.return_value = False
@@ -100,6 +112,8 @@ class BatchTests(unittest.TestCase):
                 direct = checks(module, direct=True)
                 self.assertEqual(len(old.views), original // 2)
                 self.assertEqual(len(old.merges), original // 2)
+                self.assertEqual(len(old.drops), original // 2)
+                self.assertFalse(old.active)
                 with session(module) as batch:
                     result = checks(module)
                     self.assertEqual(result["results"], direct)
@@ -107,6 +121,8 @@ class BatchTests(unittest.TestCase):
                     self.assertEqual(batch.normalized(), old.normalized())
                     self.assertEqual([r["check_id"] for r in batch.rows.values()], list(module.CRITICAL_CHECKS))
                     self.assertEqual((len(batch.views), len(batch.merges)), (1, 1))
+                    self.assertEqual(batch.drops, [batch.views[0][0]])
+                    self.assertFalse(batch.active)
                     self.assertEqual(len(batch.views[0][1]), len(module.CRITICAL_CHECKS))
                     created = [r["created_at"] for r in batch.rows.values()]
                     # Silver historically concatenates check and table without a second hash.
@@ -148,16 +164,96 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(len(fake.rows), len(module.CRITICAL_CHECKS))
                 self.assertEqual(len(fake.merges), 1)
 
-    def test_merge_error_propagates_and_retry_replaces_view(self):
+    def test_overlapping_suites_keep_their_own_sources(self):
+        for module in (bronze, silver):
+            for fail_second in (False, True):
+                with self.subTest(layer=module.__name__, fail_second=fail_second), session(module) as fake:
+                    waiting, resume = Event(), Event()
+                    execute = fake.sql
+
+                    def pause_first(sql):
+                        if sql.startswith("MERGE") and not waiting.is_set():
+                            waiting.set()
+                            if not resume.wait(10):
+                                raise TimeoutError("first MERGE never released")
+                        return execute(sql)
+
+                    fake.sql = pause_first
+                    # Serialize SQLite access while overlapping both view lifetimes.
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        first = pool.submit(checks, module, run="first")
+                        try:
+                            self.assertTrue(waiting.wait(10))
+                            held = fake.views[0][0]
+                            fake.fail_write = fail_second
+                            if fail_second:
+                                with self.assertRaisesRegex(IOError, "merge refused"):
+                                    checks(module, run="second")
+                                self.assertFalse(fake.rows)
+                            else:
+                                checks(module, run="second")
+                                self.assertEqual({r["run_id"] for r in fake.rows.values()}, {"second"})
+                            second = fake.views[1][0]
+                            self.assertNotEqual(held, second)
+                            self.assertEqual(fake.drops, [second])
+                            self.assertEqual(set(fake.active), {held})
+                        finally:
+                            fake.fail_write = False
+                            resume.set()
+                        first.result()
+                    self.assertEqual(fake.drops, [second, held])
+                    self.assertFalse(fake.active)
+                    self.assertEqual(len(fake.merges), 2)
+                    runs = ["first"] if fail_second else ["second", "first"]
+                    self.assertEqual([(r["run_id"], r["check_id"]) for r in fake.rows.values()],
+                                     [(run, check) for run in runs for check in module.CRITICAL_CHECKS])
+
+    def test_registration_conflict_leaves_owner_intact(self):
+        for module in (bronze, silver):
+            with self.subTest(layer=module.__name__), session(module) as fake, \
+                    patch("data_platform.quality._merge_source.uuid4") as uuid:
+                uuid.return_value.hex = "a" * 32
+                prefix = "jl_dq_src" if module is bronze else "jl_sdq_src"
+                name = f"{prefix}_{uuid.return_value.hex}"
+                fake.active[name] = ["owner"]
+                with self.assertRaisesRegex(ValueError, "view already exists"):
+                    checks(module)
+                self.assertEqual(fake.active, {name: ["owner"]})
+                self.assertEqual((fake.drops, fake.merges), ([], []))
+
+    def test_merge_error_propagates_and_retry_uses_fresh_view(self):
         for module in (bronze, silver):
             with session(module) as fake:
                 fake.fail_write = True
                 with self.assertRaisesRegex(IOError, "merge refused"):
                     checks(module)
                 self.assertFalse(fake.rows)
+                self.assertFalse(fake.active)
+                self.assertEqual(fake.drops, [fake.views[0][0]])
                 fake.fail_write = False
                 checks(module)
                 self.assertEqual(len(fake.rows), len(module.CRITICAL_CHECKS))
+                self.assertEqual(len(set(fake.drops)), 2)
+                self.assertFalse(fake.active)
+
+    def test_cleanup_failure_preserves_merge_error_or_allows_replay(self):
+        for module in (bronze, silver):
+            with self.subTest(layer=module.__name__), session(module) as fake:
+                cleanup = RuntimeError("drop refused")
+                fake.catalog.dropTempView.side_effect = cleanup
+                fake.fail_write = True
+                with self.assertRaisesRegex(IOError, "merge refused") as caught:
+                    checks(module)
+                self.assertIs(caught.exception.__cause__, cleanup)
+                fake.fail_write = False
+                with self.assertRaisesRegex(RuntimeError, "drop refused"):
+                    checks(module)
+                committed = fake.normalized()
+                self.assertEqual(len(committed), len(module.CRITICAL_CHECKS))
+                fake.catalog.dropTempView.side_effect = fake.drop
+                checks(module)
+                self.assertEqual(fake.normalized(), committed)
+                self.assertEqual(set(fake.active), {name for name, _ in fake.views[:2]})
 
     def test_running_ingestion_recovers_before_checkpoint(self):
         # Exercise the service boundary, with a synthetic empty page plan and fake ledger.

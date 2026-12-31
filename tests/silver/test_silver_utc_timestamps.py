@@ -17,7 +17,7 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
@@ -66,6 +66,9 @@ class _FakeDF:
 
     def first(self):
         return _FakeRow({"n": 0})
+
+    def createTempView(self, name):
+        return None
 
     def createOrReplaceTempView(self, name):
         return None
@@ -160,6 +163,8 @@ class SilverUtcTimestampRegressionTests(unittest.TestCase):
         captured = []
 
         class _CapSpark:
+            catalog = Mock()
+
             def sql(self, stmt):
                 captured.append(stmt)
                 return _FakeDF()

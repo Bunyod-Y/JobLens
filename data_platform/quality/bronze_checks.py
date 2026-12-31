@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pyspark.sql import SparkSession
 
 from data_platform.bronze.timeline import expected_status, references
+from data_platform.quality._merge_source import merge_source
 from data_platform.shared import metadata_reader as md
 
 
@@ -60,15 +61,16 @@ _pending = ContextVar("bronze_quality_rows", default=None)
 
 def _merge(rows):
     t = md.table("metadata", "data_quality_results")
-    _spark().sql(" UNION ALL ".join(rows)).createOrReplaceTempView("jl_dq_src")
-    _spark().sql(
-        f"MERGE INTO {t} AS tgt USING jl_dq_src AS src "
-        f"ON tgt.quality_result_id = src.quality_result_id "
-        f"WHEN MATCHED THEN UPDATE SET result_status = src.result_status, severity = src.severity, "
-        f"  expected_value = src.expected_value, actual_value = src.actual_value, "
-        f"  failed_record_count = src.failed_record_count, checked_at = src.checked_at "
-        f"WHEN NOT MATCHED THEN INSERT *"
-    )
+    spark = _spark()
+    with merge_source(spark, rows, "jl_dq_src") as view:
+        spark.sql(
+            f"MERGE INTO {t} AS tgt USING {view} AS src "
+            f"ON tgt.quality_result_id = src.quality_result_id "
+            f"WHEN MATCHED THEN UPDATE SET result_status = src.result_status, severity = src.severity, "
+            f"  expected_value = src.expected_value, actual_value = src.actual_value, "
+            f"  failed_record_count = src.failed_record_count, checked_at = src.checked_at "
+            f"WHEN NOT MATCHED THEN INSERT *"
+        )
 
 
 def _record(run_id, check_id, check_name, severity, status, table_name,
