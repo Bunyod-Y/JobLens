@@ -74,6 +74,12 @@ class SnapshotStorage(ABC):
     def delete(self, key: str, *, expected_version: str) -> None:
         """Delete only if the stored version matches."""
 
+    @abstractmethod
+    def unresolved_writes(self) -> tuple:
+        """Ids of writes of this adapter that raised and may still take effect. Empty when every
+        failed write is known to have landed or to be dead. The publisher never gives up its
+        guard while one is left. A wrapper must pass the answer of the inner adapter on."""
+
     def purge(self, keys) -> None:
         raise UnsupportedCapability("this storage cannot purge caches")
 
@@ -113,6 +119,9 @@ class LocalSnapshotStorage(SnapshotStorage):
             if sentinel.read_bytes() != _SENTINEL_BODY:
                 raise StorageError("the test adapter refuses a directory it did not create")
         _localfs.clear_stale(self._staging)
+
+    def unresolved_writes(self):
+        return ()  # local writes are synchronous: one that raised is over
 
     @property
     def location(self) -> Path:

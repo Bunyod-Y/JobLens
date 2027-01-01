@@ -1,4 +1,4 @@
-# Bronze -> Silver -> Gold -> publication rehearsal, one task at a time on serverless.
+# Bronze -> Silver -> Gold -> durable test publication, one task at a time on serverless.
 # Design and operator runbook: docs/orchestration.md
 resources:
   jobs:
@@ -9,7 +9,7 @@ resources:
         project: joblens
         environment: test
 
-      # Keep PAUSED until durable test publication (stage 8C) is accepted.
+      # Keep PAUSED: enabling the schedule (stage 8D) needs its own Driver approval.
       schedule:
         quartz_cron_expression: "0 0 3 * * ?"
         timezone_id: Asia/Tashkent
@@ -130,10 +130,11 @@ resources:
               - "--code-commit=${bundle.git.commit}"
 
         - task_key: rehearse_publication
+          # Publishes into private test tables. No retry: a write without a known outcome keeps
+          # the publisher guard until an operator has checked it.
           depends_on:
             - task_key: build_gold
-          max_retries: 1
-          min_retry_interval_millis: 60000
+          max_retries: 0
           retry_on_timeout: false
           disable_auto_optimization: true
           timeout_seconds: 1800
@@ -152,7 +153,8 @@ resources:
 
         - task_key: close_execution
           # Fails unless the night is complete: a job run whose last task succeeds counts as
-          # successful even when earlier tasks failed.
+          # successful even when earlier tasks failed. Therefore the health of the night is
+          # recorded at the end of this task and not in a task of its own.
           run_if: ALL_DONE
           depends_on:
             - task_key: open_execution

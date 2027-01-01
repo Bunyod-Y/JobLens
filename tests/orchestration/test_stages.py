@@ -129,7 +129,7 @@ class Outcomes(unittest.TestCase):
 
     def test_a_refused_rehearsal_leaves_gold_valid_and_fails_the_night(self):
         world = World()
-        world.publication = {"status": "FAILED"}
+        world.publication["status"] = "FAILED"
         self.assertIsInstance(world.night()["rehearse_publication"], StageFailed)
         self.assertEqual((world.row().status, world.row().error_code), (st.FAILED, "publication_not_rehearsed"))
         self.assertEqual(world.store.stage_run(world.row().gold_run_id)["status"], "SUCCESS")
@@ -466,7 +466,7 @@ class CrashAnywhere(unittest.TestCase):
     def test_a_repair_or_the_next_night_always_recovers(self):
         world, total = self.crashed(10 ** 6, after=False)
         self.assertEqual(world.row().status, st.COMPLETE)
-        self.assertEqual(total, 10)
+        self.assertEqual(total, 11)
         every = ("open_execution", "ingest_bronze", "transform_silver", "build_gold", "rehearse_publication")
         for number in range(1, total + 1):
             for after in (False, True):

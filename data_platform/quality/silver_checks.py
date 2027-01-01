@@ -10,20 +10,21 @@ the Silver checkpoint advancement (mirroring Phase 4: critical failure -> run
 outcome FAILED/PARTIAL, no checkpoint). Invalid-salary PRESENCE is not a
 failure (posting retained with flag); its consistency is checked.
 
-Evidence writes are IDEMPOTENT: MERGE on quality_result_id (run#check#table)
-so recovery replays refresh instead of duplicating (same pattern as bronze
-_checks; result_status stays within the Phase 3 enum - warnings are carried by
-SEVERITY and counts, never by a non-enum status).
+Evidence writes are idempotent. Preserve the original Silver quality_result_id
+(run_id + "#" + check_id + table_name) so recovery updates the existing row.
+Warnings use severity and counts within the Phase 3 result_status enum.
 
 Verification style: every check reads DURABLE state only (Silver/quarantine/
 Bronze tables), never in-memory run state - results are independently
 replayable.
 """
 
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 from pyspark.sql import DataFrame, SparkSession
 
+from data_platform.quality._merge_source import merge_source
 from data_platform.shared import metadata_reader as md
 from data_platform.silver import silver_writer as sw
 from data_platform.silver.scd_type2 import business_hash_expr
@@ -50,13 +51,30 @@ def _now():
 CRITICAL_CHECKS = tuple(f"SL-DQ-{i:02d}" for i in range(1, 15))
 
 
+# A direct check writes immediately. Only the suite defers its rows until all
+# checks return. Keep concurrent and nested suite calls in separate contexts.
+_pending = ContextVar("silver_quality_rows", default=None)
+
+
+def _merge(rows):
+    t = md.table("metadata", "data_quality_results")
+    spark = _spark()
+    with merge_source(spark, rows, "jl_sdq_src") as view:
+        spark.sql(
+            f"MERGE INTO {t} AS tgt USING {view} AS src "
+            f"ON tgt.quality_result_id = src.quality_result_id "
+            f"WHEN MATCHED THEN UPDATE SET result_status = src.result_status, "
+            f"  expected_value = src.expected_value, actual_value = src.actual_value, "
+            f"  failed_record_count = src.failed_record_count, checked_at = src.checked_at "
+            f"WHEN NOT MATCHED THEN INSERT *"
+        )
+
+
 def _record(run_id, check_id, check_name, severity, status, table_name,
             expected=None, actual=None, failed_count=0, error_code=None):
-    """Idempotent evidence write: MERGE on quality_result_id."""
-    t = md.table("metadata", "data_quality_results")
     now = _now()
     error_code_sql = "NULL" if error_code is None else f"'{_esc(error_code)}'"
-    _spark().sql(
+    row = (
         f"SELECT concat('{_esc(run_id)}', '#', '{_esc(check_id)}', "
         f"  '{_esc(table_name)}') AS quality_result_id, "
         f"'{_esc(run_id)}' AS run_id, 'silver' AS layer, "
@@ -67,15 +85,12 @@ def _record(run_id, check_id, check_name, severity, status, table_name,
         f"{int(failed_count)} AS failed_record_count, '{_esc(status)}' AS result_status, "
         f"{_utc_ts(now)} AS checked_at, {error_code_sql} AS error_code, "
         f"{_utc_ts(now)} AS created_at"
-    ).createOrReplaceTempView("jl_sdq_src")
-    _spark().sql(
-        f"MERGE INTO {t} AS tgt USING jl_sdq_src AS src "
-        f"ON tgt.quality_result_id = src.quality_result_id "
-        f"WHEN MATCHED THEN UPDATE SET result_status = src.result_status, "
-        f"  expected_value = src.expected_value, actual_value = src.actual_value, "
-        f"  failed_record_count = src.failed_record_count, checked_at = src.checked_at "
-        f"WHEN NOT MATCHED THEN INSERT *"
     )
+    pending = _pending.get()
+    if pending is None:
+        _merge([row])
+    else:
+        pending.append(row)
     return {"check_id": check_id, "status": status, "severity": severity,
             "failed_record_count": failed_count}
 
@@ -334,22 +349,28 @@ def run_silver_checks(run_id: str, affected_keys_df: DataFrame = None,
     Returns {results: [...], critical_failures: [check_ids], checks_run: n}.
     Only durable tables are read, so the aggregator is safe in recovery.
     """
-    results = [
-        sl_dq_01_unique_current_keys(run_id),
-        sl_dq_02_business_hash_recomputes(run_id),
-        sl_dq_03_version_continuity(run_id),
-        sl_dq_04_single_current_version(run_id),
-        sl_dq_05_validity_windows(run_id),
-        sl_dq_06_distinct_consecutive_versions(run_id),
-        sl_dq_07_current_matches_open_version(run_id),
-        sl_dq_08_enum_domains(run_id),
-        sl_dq_09_salary_consistency(run_id),
-        sl_dq_10_skills_reference_dictionary(run_id),
-        sl_dq_11_skill_rows_wellformed(run_id),
-        sl_dq_12_quarantine_consistency(run_id),
-        sl_dq_13_bronze_silver_reconciliation(run_id, affected_keys_df),
-        sl_dq_14_replay_idempotency(run_id, before_after),
-    ]
+    rows = []
+    token = _pending.set(rows)
+    try:
+        results = [
+            sl_dq_01_unique_current_keys(run_id),
+            sl_dq_02_business_hash_recomputes(run_id),
+            sl_dq_03_version_continuity(run_id),
+            sl_dq_04_single_current_version(run_id),
+            sl_dq_05_validity_windows(run_id),
+            sl_dq_06_distinct_consecutive_versions(run_id),
+            sl_dq_07_current_matches_open_version(run_id),
+            sl_dq_08_enum_domains(run_id),
+            sl_dq_09_salary_consistency(run_id),
+            sl_dq_10_skills_reference_dictionary(run_id),
+            sl_dq_11_skill_rows_wellformed(run_id),
+            sl_dq_12_quarantine_consistency(run_id),
+            sl_dq_13_bronze_silver_reconciliation(run_id, affected_keys_df),
+            sl_dq_14_replay_idempotency(run_id, before_after),
+        ]
+    finally:
+        _pending.reset(token)
+    _merge(rows)
     failures = [r["check_id"] for r in results if r["status"] == "FAIL"]
     return {"results": results, "critical_failures": failures,
             "checks_run": len(results)}

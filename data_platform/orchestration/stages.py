@@ -6,14 +6,21 @@ was lost returns BLOCKED while its row stays RUNNING.
 """
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-import tempfile
-from pathlib import Path
+import json
+from threading import Thread
+from time import sleep as _sleep
 from typing import Callable
 
+from data_platform.gold.context import snapshot_id
 from . import state as st, termination as tm
 from .context import (DICTIONARY_VERSION, LOOKBACK_DAYS, PIPELINE, SNAPSHOT_TTL, STAGES,
                       ScopeNotConfigured, configured_scope, gold_dates, require_current, stage_run_id)
 from .synthetic import adapter as synthetic_adapter
+
+
+HEALTH_SECONDS = 600  # far below the timeout of the closing task
+RIGHTS_PAUSES, RIGHTS_PAUSE_SECONDS = 3, 10
+STARTED, NOT_PUBLISHED = "STARTED", "NOT_PUBLISHED"  # own states of the recorded publication
 
 
 class Refused(RuntimeError):
@@ -30,6 +37,10 @@ class StageFailed(RuntimeError):
 
 class ExecutionIncomplete(RuntimeError):
     """Raised by the closing task so that the job run fails and alerts."""
+
+
+class HealthNotRecorded(RuntimeError):
+    """The night is settled, but its health is not or only partly recorded."""
 
 
 # ----- services ----------------------------------------------------------------------
@@ -55,32 +66,166 @@ def _gold_ready(run_id):
     return is_gold_ready(run_id)
 
 
-def _rehearse(run_id):
-    """Publish into a temporary folder through the publisher's test channel only.
+def _spark():
+    from pyspark.sql import SparkSession
+    return SparkSession.getActiveSession()
 
-    The adapters and their state disappear with the task. This proves that the
-    snapshot can be exported, authorized, verified and activated, nothing more.
+
+class _PatientAuthority:
+    """Asks an unanswered question about a right again, a few times per publication.
+
+    Without an answer right after the activation the publisher withdraws the new snapshot, and
+    then no snapshot is live. One failed read must not cause that. A denial is an answer.
+    """
+
+    def __init__(self, authority, sleep):
+        self.authority, self.sleep, self.pauses = authority, sleep, RIGHTS_PAUSES
+
+    def evaluate(self, source_id, permission_type, at):
+        while True:
+            try:
+                return self.authority.evaluate(source_id, permission_type, at)
+            except Exception:
+                if not self.pauses:
+                    raise
+                self.pauses -= 1
+                self.sleep(RIGHTS_PAUSE_SECONDS)
+
+
+def _publish(run_id, clock=None, sleep=_sleep):
+    """Publish the snapshot into the private test tables through the publisher's test channel.
+
+    Repeating the call is safe: a live snapshot is confirmed, an interrupted publication
+    continues from its record. While an earlier write may still land, the publisher keeps
+    its guard, and this call is refused as busy. A failure carries ``settled``: True when
+    every write of this call has a known outcome.
     """
     from data_platform.publishing.authorization import SYNTHETIC_SOURCE_POLICY, Channel
-    from data_platform.publishing.guard import LocalPublisherGuard
+    from data_platform.publishing.delta_adapters import open_delta_control
     from data_platform.publishing.publisher import SnapshotPublisher
-    from data_platform.publishing.registry import LocalPublicationRegistry
     from data_platform.publishing.spark_adapters import SparkGoldSnapshotSource, SparkPermissionAuthority
-    from data_platform.publishing.storage import LocalSnapshotStorage
 
-    with tempfile.TemporaryDirectory(prefix="joblens-rehearsal-") as folder:
-        root = Path(folder)
-        registry = LocalPublicationRegistry(root / "registry")
-        publisher = SnapshotPublisher(
-            gold=SparkGoldSnapshotSource(), authority=SparkPermissionAuthority(),
-            storage=LocalSnapshotStorage(root / "site"), registry=registry,
-            guard=LocalPublisherGuard.provision(root / "guard"),
-            source_policy=SYNTHETIC_SOURCE_POLICY, channel=Channel.TEST, ttl=SNAPSHOT_TTL)
+    control = open_delta_control(_spark(), clock)
+    publisher = SnapshotPublisher(
+        gold=SparkGoldSnapshotSource(), authority=_PatientAuthority(SparkPermissionAuthority(), sleep),
+        storage=control.storage, registry=control.registry, guard=control.guard,
+        source_policy=SYNTHETIC_SOURCE_POLICY, channel=Channel.TEST, clock=clock,
+        ttl=SNAPSHOT_TTL)
+    try:
         result = publisher.publish(run_id)
-        record = registry.get(result.snapshot_id)
-        return {"snapshot_id": result.snapshot_id, "status": result.status, "durable": False,
-                "published_at": record.published_at, "expires_at": record.expires_at,
-                "record_count": record.record_count, "artifacts": result.artifacts}
+    except Exception as failure:
+        # The type of the failure does not tell: the publisher reports the first cause, also
+        # when a later write, for example of the FAILED status, was lost.
+        failure.settled = not any(
+            part.open_writes for part in (control.storage, control.registry, control.guard))
+        raise
+    record = control.registry.get(result.snapshot_id)
+    return {"snapshot_id": result.snapshot_id, "status": record.status, "durable": True,
+            "published_at": record.published_at, "expires_at": record.expires_at,
+            "record_count": record.record_count, "artifacts": result.artifacts}
+
+
+def _publisher_holder():
+    """Who owns the publisher guard, or None. Fails when a publication table is missing."""
+    from data_platform.publishing.delta_adapters import open_delta_control
+    owner = open_delta_control(_spark()).guard.inspect()["owner"]
+    return None if owner is None else owner["holder"]
+
+
+def _published(run_id, now):
+    """Whether a reader gets the snapshot of this Gold run.
+
+    True: published, not expired, not being withdrawn, and the stored pointer is exactly the
+    registered one. False: there is no pointer, or it names another snapshot. None: the pointer
+    names this snapshot or cannot be read, but not all of the above holds, for example because
+    the publisher stopped between the pointer and the registry.
+    """
+    from data_platform.gold.context import snapshot_id
+    from data_platform.publishing.canonical import epoch_micros, sha256_hex, utc_micros
+    from data_platform.publishing.delta_adapters import open_delta_control
+    from data_platform.publishing.errors import ObjectNotFound
+    from data_platform.publishing.exporter import JsonSnapshotExporter
+    from data_platform.publishing.registry import PUBLISHED
+    from data_platform.publishing.storage import storage_key
+
+    control, path = open_delta_control(_spark()), JsonSnapshotExporter.pointer_path
+    try:
+        pointer = control.storage.read(storage_key(path)).data
+    except ObjectNotFound:
+        return False
+    try:
+        if json.loads(pointer)["snapshot_id"] != snapshot_id(run_id):
+            return False
+    except (ValueError, KeyError, TypeError):
+        return None
+    record = control.registry.get(snapshot_id(run_id))
+    exact = (record is not None and record.run_id == run_id and record.status == PUBLISHED
+             and record.withdrawal is None and epoch_micros(now) < utc_micros(record.expires_at)
+             and sha256_hex(pointer) == record.artifacts[path]["sha256"])
+    return True if exact else None
+
+
+def _stored_health(spark, report):
+    """Which parts of a report can be read back. A part that cannot be read counts as missing."""
+    from data_platform import monitoring
+    from data_platform.gold.inputs import table
+    body, found = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False), []
+    try:
+        rows = spark.sql(
+            f"SELECT report_json FROM {table('metadata', 'operational_health')} WHERE execution_id = :execution "
+            f"AND job_run_id = :job AND evaluated_at = CAST(:at AS TIMESTAMP)",
+            args={"execution": report["execution_id"], "job": report["job_run_id"],
+                  "at": report["evaluated_at"]}).collect()
+        found += ["table"] if body in [row["report_json"] for row in rows] else []
+    except Exception:
+        pass
+    try:
+        with open(monitoring.LATEST, encoding="utf-8") as stream:
+            found += ["latest file"] if stream.read() == body else []
+    except OSError:
+        pass
+    return found
+
+
+def _record_health(execution, job_run_id, clock=None):
+    """Evaluate and store the health of a settled night. Reads evidence, never repairs.
+
+    Runs in a thread with a time limit: a statement or volume that does not answer must not
+    use up the time of the closing task, which would hide the failure of the night.
+    """
+    spark, results = _spark(), []  # the active session belongs to this thread
+
+    def work():
+        try:
+            results.append((_health_report(spark, execution, job_run_id, clock), None))
+        except BaseException as failure:
+            results.append((None, failure))
+    thread = Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(HEALTH_SECONDS)
+    if not results:
+        raise HealthNotRecorded(f"the health was not recorded within {HEALTH_SECONDS} seconds")
+    status, failure = results[0]
+    if failure is not None:
+        raise failure
+    return status
+
+
+def _health_report(spark, execution, job_run_id, clock):
+    from data_platform.monitoring.health import evaluate, record
+    report = evaluate(spark, scope_id=execution.scope.scope_id, execution_id=execution.execution_id,
+                      job_run_id=job_run_id, now=clock() if clock else datetime.now(timezone.utc))
+    failure = None
+    try:
+        record(spark, report)
+    except Exception as exc:
+        failure = exc
+    found = _stored_health(spark, report)
+    print(json.dumps({"health": report["status"], "evaluated_at": report["evaluated_at"], "stored": found}))
+    if failure is not None or len(found) != 2:
+        raise HealthNotRecorded(f"health {report['status']} of {report['evaluated_at']} is not completely "
+                                f"recorded; found: {', '.join(found) or 'nothing'}") from failure
+    return report["status"]
 
 
 @dataclass(frozen=True)
@@ -89,7 +234,10 @@ class Services:
     silver: Callable = _run_silver
     gold: Callable = _build_gold
     gold_ready: Callable = _gold_ready
-    rehearse: Callable = _rehearse
+    publish: Callable = _publish
+    publisher_holder: Callable = _publisher_holder
+    published: Callable = _published
+    health: Callable = _record_health
     termination: Callable = tm.verify
     adapter: Callable = synthetic_adapter
     clock: Callable = lambda: datetime.now(timezone.utc)
@@ -109,14 +257,14 @@ def _silver_config(scope):
             "country_code": scope.country_code, "dictionary_version": DICTIONARY_VERSION}
 
 
-def _require_ended(store, services, job_run_id, what):
+def _require_ended(store, services, execution, job_run_id, what):
     """Refuse unless the job run is proven unable to write: ended, with every statement final.
 
     An operator statement fills only the two gaps the APIs leave. For a run that still
     exists it must be younger than the end of the run, or a repair may have come later.
     """
     try:
-        evidence = services.termination(job_run_id)
+        evidence = services.termination(job_run_id, checker=execution.job_run_id)
     except Exception as exc:
         raise Refused(f"no termination evidence for job run {job_run_id} ({what})") from exc
     if type(evidence) is not tm.Evidence:
@@ -183,7 +331,7 @@ def _check_resumable(store, services, execution, row):
     if row.config_sha256 != execution.scope.digest():
         raise Refused("the scope configuration changed since this execution started")
     if row.job_run_id != execution.job_run_id:
-        _require_ended(store, services, row.job_run_id, "it started this execution")
+        _require_ended(store, services, execution, row.job_run_id, "it started this execution")
 
 
 def open_execution(store, services, execution):
@@ -200,14 +348,14 @@ def open_execution(store, services, execution):
     # Tasks of one job run are sequential, so only other job runs need proof that they ended.
     before = {guard.job_run_id, row.job_run_id if row else None} - {None, execution.job_run_id}
     if not guard.free and guard.job_run_id in before:
-        _require_ended(store, services, guard.job_run_id, "it holds the orchestration guard")
+        _require_ended(store, services, execution, guard.job_run_id, "it holds the orchestration guard")
     mine = (guard.execution_id, guard.job_run_id) == (execution.execution_id, execution.job_run_id)
     if not mine:
         guard = store.acquire(guard, execution.execution_id, execution.job_run_id)
     touched = []
     try:
         for job_run_id in sorted(before):  # again: a repair may have started since
-            _require_ended(store, services, job_run_id, "it worked on this pipeline before")
+            _require_ended(store, services, execution, job_run_id, "it worked on this pipeline before")
         _settle_earlier_nights(store, services, execution, row, touched)
     except Refused:
         if touched:  # every one of them ended, or the exception would not be a refusal
@@ -233,6 +381,7 @@ def _settle_earlier_nights(store, services, execution, row, touched):
     scope = execution.scope
     if store.gold_owner() is not None:
         raise Refused("the Gold writer guard is held; follow the Gold ownership runbook")
+    _require_free_publisher(services)
     unfinished = [other for other in store.unfinished() if other.execution_id != execution.execution_id]
     own = {row.run_id(stage) for stage in STAGES} if row else set()
     earlier = [run for run in store.open_runs(scope) if run["run_id"] not in own]
@@ -254,7 +403,7 @@ def _settle_earlier_nights(store, services, execution, row, touched):
     others = [other for other in unfinished if other.scope_id == scope.scope_id]
     for job_run_id in sorted({other.job_run_id for other in (*others, *owners.values())}):
         if job_run_id != execution.job_run_id:
-            _require_ended(store, services, job_run_id, "it left an unfinished night")
+            _require_ended(store, services, execution, job_run_id, "it left an unfinished night")
     earlier.sort(key=lambda run: (owners[run["run_id"]].admission_sequence, STAGES.index(_stage_of(run))))
     for run in earlier:
         touched.append(run["run_id"])
@@ -262,6 +411,17 @@ def _settle_earlier_nights(store, services, execution, row, touched):
     for other in others:
         _close_earlier_night(store, other)
     _require_reviewed(store, scope)
+
+
+def _require_free_publisher(services):
+    """A publication whose writes may still land is never taken over, like a Gold build. Also
+    stops a night that could not publish before it uses any compute for its data."""
+    try:
+        holder = services.publisher_holder()
+    except Exception as exc:
+        raise Refused("the publication tables cannot be read; is setup script 19 applied?") from exc
+    if holder is not None:
+        raise Refused(f"the publisher guard is held by {holder}; follow the publisher ownership runbook")
 
 
 def _require_reviewed(store, scope):
@@ -397,14 +557,30 @@ def build_gold(store, services, execution):
 
 
 def rehearse_publication(store, services, execution):
+    """Publish durably, but only into private test tables: a rehearsal of a public release."""
     row = _enter(store, services, execution)
     if row.status == st.COMPLETE:
         return row
     _require_success(store, "gold", row.gold_run_id)
     _require_usable_gold(store, services, row.gold_run_id)
-    outcome = services.rehearse(row.gold_run_id)
-    if outcome["status"] != "PUBLISHED":
-        raise StageFailed(f"the publication rehearsal ended {outcome['status']}")
+    # Recorded first. Only a success or a failure without open writes replaces it, so a crash,
+    # an interruption or an unknown answer leaves the night unsettled. A refusal of a later
+    # attempt says nothing about the writes of an earlier one.
+    unsettled = row.publication is not None and row.publication.get("status") == STARTED
+    if not unsettled or row.publication["run_id"] != row.gold_run_id:
+        row = store.save(row, publication={"run_id": row.gold_run_id, "status": STARTED})
+    try:
+        outcome = services.publish(row.gold_run_id)
+        if outcome["status"] != "PUBLISHED" or outcome.get("durable") is not True:
+            raise StageFailed(f"the publication ended {outcome['status']}")
+    except Exception as exc:
+        try:
+            if (not unsettled and (isinstance(exc, StageFailed) or getattr(exc, "settled", False) is True)
+                    and services.published(row.gold_run_id, services.clock()) is False):
+                store.save(row, publication={"run_id": row.gold_run_id, "status": NOT_PUBLISHED})
+        except Exception as other:  # the night then stays unsettled
+            exc.add_note(f"In addition, the outcome was not recorded: {type(other).__name__}: {other}")
+        raise
     return store.save(row, publication={**outcome, "run_id": row.gold_run_id})
 
 
@@ -412,7 +588,8 @@ def _verdict(store, services, row):
     """Status and reason of an execution, from durable evidence only.
 
     INTERRUPTED means unsettled: a recorded run is not terminal, or its first write was
-    never seen, or Gold still holds its guard. Something may still write then.
+    never seen, or Gold or the publication of this night still holds its guard. Something
+    may still write then.
     """
     recorded = [(stage, store.stage_run(row.run_id(stage))) for stage in STAGES if row.run_id(stage)]
     for stage, run in recorded:
@@ -420,6 +597,10 @@ def _verdict(store, services, row):
             return st.INTERRUPTED, f"{stage}_{'unsettled' if run is None else 'unfinished'}"
     if row.gold_run_id is not None and store.gold_owner() == row.gold_run_id:
         return st.INTERRUPTED, "gold_ownership_unsettled"
+    if row.gold_run_id is not None and services.publisher_holder() == f"publish:{snapshot_id(row.gold_run_id)}":
+        return st.INTERRUPTED, "publication_ownership_unsettled"
+    if row.publication is not None and row.publication.get("status") == STARTED:
+        return st.INTERRUPTED, "publication_unsettled"
     for stage, run in recorded:
         if run["status"] != "SUCCESS":
             return st.FAILED, f"{stage}_{run['status'].lower()}"
@@ -428,8 +609,11 @@ def _verdict(store, services, row):
             return st.FAILED, f"{stage}_not_run"
     if services.gold_ready(row.gold_run_id) is not True:
         return st.FAILED, "gold_not_ready"
-    if row.publication is None or row.publication.get("run_id") != row.gold_run_id:
+    if row.publication is None or (row.publication.get("run_id"), row.publication.get("status")) != (
+            row.gold_run_id, "PUBLISHED"):
         return st.FAILED, "publication_not_rehearsed"
+    if services.published(row.gold_run_id, services.clock()) is not True:
+        return st.FAILED, "publication_not_live"
     return st.COMPLETE, None
 
 
@@ -465,6 +649,37 @@ def close_execution(store, services, execution):
     return row
 
 
-TASKS = {task.__name__: task for task in (
-    open_execution, ingest_bronze, transform_silver, build_gold, rehearse_publication,
-    close_execution)}
+def close_night(store, services, execution):
+    """The closing task: settle the night, then record its health.
+
+    Health is part of this task and not a task of its own. Databricks judges a job run by
+    its last task, so a separate health task that succeeds would hide a failed night. A
+    failure of the night stays the reported failure and is printed before the health is
+    recorded. Health alone can only add a failure.
+    """
+    row = failure = None
+    try:
+        row = close_execution(store, services, execution)
+    except Exception as exc:
+        failure = exc
+        print(f"closing the night failed: {type(exc).__name__}: {exc}", flush=True)
+    if row is not None and row.job_run_id != execution.job_run_id:
+        return row  # a replay of a complete night of another job run writes nothing
+    try:
+        # The health belongs to the job run that owns the night, also when this start was refused.
+        known = store.find(execution.execution_id) if row is None else row
+        services.health(execution, known.job_run_id if known else execution.job_run_id)
+    except Exception as exc:
+        if failure is None:
+            raise
+        failure.add_note(f"In addition, the health of the night was not recorded: {type(exc).__name__}: {exc}")
+    except BaseException as exc:  # interrupted from outside: that wins, but it names the cause
+        raise exc from failure
+    if failure is not None:
+        raise failure
+    return row
+
+
+TASKS = {**{task.__name__: task for task in (
+    open_execution, ingest_bronze, transform_silver, build_gold, rehearse_publication)},
+    "close_execution": close_night}

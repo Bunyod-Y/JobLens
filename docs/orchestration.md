@@ -1,8 +1,8 @@
-# Nightly orchestration (Phase 8)
+# Nightly orchestration (Phases 8 and 9)
 
-**Status: stage 8A, local implementation. Nothing here has run on Databricks.** The setup scripts are not applied and the job is not deployed. The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
+**Status: validated on Databricks in the `test` environment** with commit `e3456e7`, including durable publication, health recording and the corrected takeover check, see [phase_9_closure.md](phase_9_closure.md). The job is deployed there and its schedule is paused. The version without durable publication is described in [phase_8_closure.md](phase_8_closure.md). The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
 
-One Lakeflow job builds one night: Bronze, Silver, Gold, then a rehearsal of the publication. The accepted services are called unchanged. This package adds what they do not have: one identity for a night, admission of one execution at a time, recovery of earlier nights, and durable page-plan evidence for Gold.
+One Lakeflow job builds one night: Bronze, Silver, Gold, then a durable publication into private test tables. The accepted services are called unchanged. This package adds what they do not have: one identity for a night, admission of one execution at a time, recovery of earlier nights, and durable page-plan evidence for Gold.
 
 ## 1. Files
 
@@ -14,10 +14,10 @@ One Lakeflow job builds one night: Bronze, Silver, Gold, then a rehearsal of the
 | `data_platform/orchestration/stages.py` | The six tasks |
 | `data_platform/orchestration/synthetic.py` | Deterministic mock postings of a night |
 | `data_platform/orchestration/run_task.py` | Entry point of every task |
-| `data_platform/setup/17_orchestration_test.sql` | Two tables with CHECK constraints. Proposed, not applied |
-| `data_platform/setup/18_orchestration_test_seed.sql` | Synthetic source, budget and eight test permissions. Proposed, not applied |
+| `data_platform/setup/17_orchestration_test.sql` | Two tables with CHECK constraints. Applied |
+| `data_platform/setup/18_orchestration_test_seed.sql` | Synthetic source, budget and eight test permissions. Applied |
 | `databricks.yml`, `resources/nightly_snapshot.job.yml` | Bundle with one paused `test` target |
-| `tests/orchestration_runtime/`, `docs/phase_8_runtime_manifest.md` | Probes for real Delta tables. Prepared, not executed |
+| `tests/orchestration_runtime/`, `docs/phase_8_runtime_manifest.md` | Probes for real Delta tables. Executed in Phase 8 |
 
 ## 2. Tasks
 
@@ -32,10 +32,11 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 | `ingest_bronze` | Run row `SUCCESS`, checkpoint names this run, page plan recorded, request manifest proves the plan | 2 |
 | `transform_silver` | Run row `SUCCESS` | 2 |
 | `build_gold` | Run row `SUCCESS` and `is_gold_ready` is true | 0 |
-| `rehearse_publication` | The publisher's test channel reached `PUBLISHED` on temporary disk | 1 |
-| `close_execution` | Every stage above is proven complete | 1 |
+| `rehearse_publication` | The snapshot is `PUBLISHED` in the durable test tables | 0 |
+| `close_execution` | Every stage above is proven complete, the snapshot is live, and the health of the night is recorded | 1 |
 
 * Outcomes are read from `pipeline_runs`, never from a return value. A recovered run whose permission was lost returns `BLOCKED` while its row stays `RUNNING`.
+* `close_execution` settles the night first and then records its health, see [operations.md](operations.md). A failure of the night stays the reported failure; a health problem is only added to it. A complete night whose health is not completely recorded also fails the task, but stays `COMPLETE`. Repairing the task records the health again.
 * `close_execution` fails unless the night is `COMPLETE`. Databricks reports a run whose last task succeeded as successful, even when earlier tasks failed, and would send no failure alert.
 * Serverless adds its own retries unless `disable_auto_optimization` is set, so every task sets it.
 * Tasks exchange nothing through task values. A repair reads the same durable rows as the first attempt.
@@ -66,7 +67,7 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 | `OPEN` | Admitted, stages may write | Any status below |
 | `COMPLETE` | Every stage proven | Nothing. A replay writes nothing |
 | `FAILED` | Settled without success | Repair, unless a later night exists |
-| `INTERRUPTED` | Unsettled: a recorded run is not terminal, was never seen, or Gold still holds its guard. **The night keeps the admission guard** | Repair by its own job run, or takeover with proof |
+| `INTERRUPTED` | Unsettled: a recorded run is not terminal, was never seen, Gold or the publication of this night still holds its guard, or a write of its publication has no known outcome. **The night keeps the admission guard** | Repair by its own job run, or takeover with proof |
 | `RECOVERED_DATA_ONLY` | A later night finished its Bronze and Silver runs, and every required critical check passed | Nothing. It gets no Gold build and is never resumed |
 
 **Admission.** `metadata_orchestration_guard` is one row on a `Serializable` Delta table, taken by a conditional update that is confirmed by reading back. It covers what the job setting `max_concurrent_runs: 1` cannot: a second deployment or a manual run is another job. It does not cover a notebook that calls the services directly. Its generation only grows. The generation at the first admission is stored with the night and orders nights, so a wrong clock on a worker cannot reorder them.
@@ -82,19 +83,23 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 1. The Jobs API reports the run, every task and every repair as terminated.
 2. The Query History API shows a final state for every statement of the run, and statements for every task that started. A cancelled task can leave a statement running on the server.
 
+The history lags by seconds, so an incomplete answer about an ended run is asked for again: three questions in total, ten seconds apart. A later answer never replaces an earlier one by less: a statement that was seen running stays outstanding until it is shown as final, also when the next question fails or the run is no longer found. The task that asks belongs to a run of the same job, and its own last statement is often still shown as running. In Phase 8 this most likely refused both takeover attempts. Its statements are now recognised by the task run IDs of the asking job run, and in Phase 9 the takeover of a night cancelled during Silver succeeded. A running statement with any other or no origin still prevents the takeover.
+
+A job run in which a task failed has two descriptions. The newer one says `TERMINATED`, the older one `INTERNAL_ERROR`. Phase 8 recorded this for all three runs with a failed task. It counts as ended only in exactly this combination: newer state `TERMINATED`, result `FAILED`, reason `RUN_EXECUTION_ERROR` of type `CLIENT_ERROR`. Without this rule no night that failed or crashed on its own could ever be taken over. Every other `INTERNAL_ERROR` still proves nothing, and tasks, repairs and statements are judged separately in all cases.
+
 | Answer | Automatic takeover | With an operator statement |
 | --- | --- | --- |
 | Terminated, all statements final | Yes | Not needed |
 | Terminated, statements cannot be listed | No | Yes, if made after the run ended |
 | Run not found (404) | No | Yes |
 | Active, or a statement is not final | No | No |
-| Timeout, 401, 403, 429, 5xx, unknown state, `INTERNAL_ERROR`, incomplete answer | No | No |
+| Timeout, 401, 403, 429, 5xx, unknown state, any other `INTERNAL_ERROR`, incomplete answer | No | No |
 
 The operator statement carries the same evidence as the Gold runbook: termination record, statement history, operator, approval, and zero outstanding statements. `system.query.history` is not used, because it lists finished statements only and up to an hour late.
 
 **Earlier nights.** Before a new night starts, `open_execution`:
 
-1. stops if the Gold writer guard is held or damaged (wrong resource, incomplete owner);
+1. stops if the Gold writer guard is held or damaged (wrong resource, incomplete owner), if the publisher guard is held, or if the publication tables cannot be read;
 2. stops if an unfinished run has an unknown origin or belongs to Gold, or if an unfinished night has a scope that is not configured or was changed;
 3. stops unless the job runs that left them are proven unable to write;
 4. finishes the Bronze and Silver runs with their original run IDs and the postings of their own date, oldest night first;
@@ -105,11 +110,32 @@ The review in step 6 is also required before a failed run is replaced within the
 
 An incomplete (`PARTIAL`) Bronze run does not stop the next night.
 
+Gold builds and publications are never taken over. An earlier night that had finished its data but not its publication becomes `RECOVERED_DATA_ONLY`; the new night publishes its own snapshot.
+
 ## 5. Publication
 
-`rehearse_publication` runs the real publisher on its test channel in a temporary folder with a 30-hour expiry. The publisher's own default of 24 hours is unchanged. 30 hours covers a night that finishes up to 6 hours later than the one before. A completely missed night still takes listings offline.
+`rehearse_publication` runs the real publisher on its test channel with the durable tables of [durable_publication.md](durable_publication.md) and a 30-hour expiry. It is still a rehearsal: only this workspace can read the result. The publisher's own default of 24 hours is unchanged. 30 hours covers a night that finishes up to 6 hours later than the one before. A completely missed night still takes listings offline.
 
-The rehearsal proves that this snapshot can be exported, authorized, verified and activated. **It publishes nothing that outlives the task**, so replacing or keeping a previously published snapshot is not exercised here. **The schedule must stay paused until that works.** It is stage 8C: version files in a private `joblens.test` volume, the pointer in Delta, and the Delta registry and guard proposed in [snapshot_publisher.md](snapshot_publisher.md). Earlier Gold snapshots are never changed by a later build.
+The snapshot of the previous night stays live until the pointer is replaced in one step, and also when anything fails before that:
+
+| Outcome | Night | Live snapshot |
+| --- | --- | --- |
+| Published | `COMPLETE` | The new one |
+| Failed with a known outcome | `FAILED`, both guards free | The previous one, with two exceptions. **A right that is proven denied** withdraws every stored snapshot of the source. **Rights that cannot be read right after the pointer was replaced** withdraw the new snapshot, and the previous one is already superseded: no snapshot is live |
+| Interrupted, or a write without a known outcome | `INTERRUPTED`. The admission guard stays held. The publisher guard also stays held while any write of the publication may still land | The previous or the new one, always complete |
+
+The task never repeats a write whose outcome is unknown. How a night knows that:
+
+* `rehearse_publication` stores `STARTED` in the row of the night before it calls the publisher. Only a success replaces it, or a failure in which every write has a known outcome and the pointer does not name the new snapshot. The adapters count writes without a known outcome, because the publisher reports the first cause of a failure and not a later lost write.
+* A crash, a cancellation or a lost answer therefore leaves `STARTED`, and the night closes as `INTERRUPTED`. This also covers a lost acquisition of the publisher guard, after which that guard is still free.
+* A refusal of a later attempt does not remove the mark of an earlier one. Only a success does.
+* A repair of the same job run is always allowed. Another job run needs the proof of section 4. That proof covers all statements, so nothing can land after it.
+
+To make the second exception rare, an unanswered question about a right is asked again after ten seconds, at most three times per publication. A denial is an answer and is never asked again.
+
+`COMPLETE` also requires that a reader gets the snapshot when the night closes: published, not expired, not being withdrawn, and the stored pointer is exactly the one of this Gold run.
+
+**The schedule stays paused** until the Driver has approved stage 8D. This version has passed the runtime campaign of [phase_9_runtime_manifest.md](phase_9_runtime_manifest.md). Earlier Gold snapshots are never changed by a later build.
 
 ## 6. Operator runbook
 
@@ -126,13 +152,20 @@ Start with the message of the first failed task. `metadata_pipeline_executions` 
 | Only `close_execution` failed, everything else is complete | Repair. The closing task checks again and completes the night |
 | "The Gold writer guard is held" | Follow *Interrupted ownership* in [gold_architecture.md](gold_architecture.md), then repair the same job run. Never reset the guard |
 | "Gold run ... is unfinished" and the guard is free | Repair the job run that started it |
+| "The publisher guard is held" or `publication_ownership_unsettled` | The previous snapshot is still served. Follow section 7 of [snapshot_publisher.md](snapshot_publisher.md): prove that the job run and its statements ended, release exactly the recorded owner with Driver approval, then repair the same job run |
+| "The publication tables cannot be read" | Setup script 19 is missing or access failed. Nothing was started |
+| `publication_unsettled` | The publisher guard is free, but the publication did not end cleanly: a write got no answer and was then seen to have landed, taking the guard itself got no answer, or the new snapshot is live and the registry is not finished. Repair the same job run: the publisher reads the state first and continues or refuses. If the repair is refused for another reason, the next night takes over once the end of this job run is proven |
+| The snapshot is `FAILED`, `EXPIRED` or `REVOKED` | It is never published again. Start the job with a new `label` |
+| "The snapshot was superseded" and nothing is live | The rights could not be read right after the activation. Restore the access. Then start the job with a new `label`, or restore the snapshot with an explicit rollback while it has not expired |
+| `publication_not_live` | The snapshot expired before the night was closed, or something changed the pointer after the publication, for example a revocation. Check the publication registry before a repair |
+| "Health ... is not completely recorded" | The night is settled. The message names the parts that exist. Fix the access, then repair `close_execution` |
 | "Job run ... is not proven to have ended" | The message has the reason. If the job run still exists, repairing it is always the simplest way. If it is active or a statement runs, wait or cancel it. If the API failed, start again later. If the run is gone or its statements cannot be listed, collect the evidence yourself and record it as below |
 | "Its scope is retired" or "unknown scope" | Configure the scope again, finish the night, then retire it |
 | "Keeps the guard because its outcome is unknown" | `open_execution` stopped before it recorded the night. Repair the same job run |
 | "Was never opened" | The repair changed the date or label. Repair with the original values, or start a new job run |
 | "Awaits review" | Inspect the Bronze run, then record the review as below |
 | "Was not started by this pipeline" | Find the owner. Only its owner finishes or cancels it |
-| Publication is not authorized | Gold stays valid. Restore the right with a new permission version, then repair |
+| Publication is not authorized | Gold stays valid. **A right that is proven denied also withdraws every stored snapshot of the source.** Restore the right with a new permission version, then repair or start with a new `label` |
 
 Recording an operator statement, in a notebook on the deployed files while no night is running:
 
@@ -175,11 +208,11 @@ The repository is public. The workspace comes from the CLI profile. Alert addres
 {"alert_emails": ["<address>"]}
 ```
 
-Deploying is part of stage 8B and needs Driver approval, as does applying scripts 17 and 18. Deploy only from a clean checkout of the approved commit, because the recorded `code_commit` does not show local changes, and never while a run is active.
+Every deployment needs Driver approval, as does applying setup scripts. Deploy only from a clean checkout of the approved commit, because the recorded `code_commit` does not show local changes, and never while a run is active.
 
-## 8. To be proven in stage 8B
+## 8. Runtime evidence
 
-First the probes of [phase_8_runtime_manifest.md](phase_8_runtime_manifest.md), then:
+Stage 8B proved the version without durable publication, see [phase_8_closure.md](phase_8_closure.md). Phase 9 proved what this version adds, see [phase_9_closure.md](phase_9_closure.md), which also lists what is still open. The list of stage 8B was:
 
 * A complete night, a replay, and a second night with new, changed and unchanged postings on real Delta tables.
 * Crash recovery in Bronze and Silver without duplicates, and the Gold runbook.
@@ -203,4 +236,4 @@ First the probes of [phase_8_runtime_manifest.md](phase_8_runtime_manifest.md), 
 python -B -W ignore::ResourceWarning -m unittest discover -s tests/orchestration
 ```
 
-The store's real SQL runs against SQLite tables that are built from setup script 17 and enforce its constraints. Services are scripted. That covers conditions, states and recovery, including a crash before and after every durable write, but not Delta conflicts. Contract tests check the real service signatures, the synthetic source through the real adapter, the setup scripts, and one rehearsal with the real publisher. `test_bundle.py` checks the job definition, and against the schema of the installed Databricks CLI when there is one. It never contacts a workspace.
+The store's real SQL runs against SQLite tables that are built from setup scripts 17 and 19 and enforce their constraints. Services are scripted. That covers conditions, states and recovery, including a crash before and after every durable write, but not Delta conflicts. Contract tests check the real service signatures, the synthetic source through the real adapter, the setup scripts, and `test_durable_night.py` runs complete nights with the real publisher and the real health check, with a kill, a lost answer and a conflict at every write of the publication. `test_bundle.py` checks the job definition, and against the schema of the installed Databricks CLI when there is one. It never contacts a workspace.

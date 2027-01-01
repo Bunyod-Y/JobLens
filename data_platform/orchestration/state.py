@@ -58,7 +58,7 @@ class ExecutionRow:
     write_token: str = None
     generations: dict = field(default_factory=dict)  # stage -> generation of its recorded run
     plan: dict = None          # pages, total and stability reported by the adapter
-    publication: dict = None   # outcome of the publication rehearsal
+    publication: dict = None   # outcome of the durable test publication
     revision: int = 1
 
     def run_id(self, stage):

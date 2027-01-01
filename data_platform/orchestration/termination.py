@@ -5,6 +5,10 @@ task and every repair as terminated, and the Query History API shows a final sta
 every statement those tasks sent. A cancelled or timed-out task can leave a statement
 running on the server, so an ended job run alone proves nothing about its writes.
 
+The job run that asks is usually a run of the same job, and the history can still show its
+own last statement as running. Its statements are recognised by its own task run ids. Any
+other running statement that cannot be attributed prevents the proof.
+
 A missing run (404), a timeout, a refused or failed request, an unknown state and an
 incomplete answer are all "not proven". ``system.query.history`` cannot replace the
 API: it lists finished statements only, up to an hour late.
@@ -21,12 +25,15 @@ SETTLED = "SETTLED"          # every statement of the run is final
 OUTSTANDING = "OUTSTANDING"  # at least one statement is not final
 
 _ACTIVE = {"QUEUED", "PENDING", "RUNNING", "TERMINATING", "BLOCKED", "WAITING", "WAITING_FOR_RETRY"}
+_FAILED_WORKLOAD = ("RUN_EXECUTION_ERROR", "CLIENT_ERROR")
 _FINAL_STATEMENTS = {"FINISHED", "FAILED", "CANCELED"}
 _NEVER_STARTED = {"UPSTREAM_FAILED", "UPSTREAM_CANCELED", "EXCLUDED", "SKIPPED"}
 _JOB_RUN = re.compile(r"[1-9][0-9]{0,18}")
 _MAX_ID = 2 ** 63 - 1
 _HISTORY_MS = 30 * 24 * 3600 * 1000  # longest range the Query History API accepts
 _MAX_PAGES = 50
+# The history lags behind by seconds. Every attempt asks everything again and is judged alone.
+_ATTEMPTS, _PAUSE_SECONDS = 3, 10
 
 
 @dataclass(frozen=True)
@@ -53,9 +60,17 @@ def _text(value):
 
 def _state(item):
     """TERMINATED, ACTIVE or UNVERIFIED from both state models of the Jobs API."""
-    current = getattr(getattr(item, "status", None), "state", None)
+    status = getattr(item, "status", None)
+    current = getattr(status, "state", None)
     legacy = getattr(getattr(item, "state", None), "life_cycle_state", None)
-    # INTERNAL_ERROR is a failure of the Jobs service itself. It does not prove an end.
+    # INTERNAL_ERROR alone can be a failure of the Jobs service itself and proves no end. But
+    # the old model also shows it for every run in which a task simply failed. Only then does
+    # the new model name both the end and a failure of the workload.
+    details = getattr(status, "termination_details", None)
+    if (_text(legacy) == "INTERNAL_ERROR" and _text(current) == "TERMINATED"
+            and _text(getattr(getattr(item, "state", None), "result_state", None)) == "FAILED"
+            and (_text(getattr(details, "code", None)), _text(getattr(details, "type", None))) == _FAILED_WORKLOAD):
+        return TERMINATED
     votes = [TERMINATED if _text(value) in terminal else ACTIVE if _text(value) in _ACTIVE else UNVERIFIED
              for value, terminal in ((current, {"TERMINATED"}), (legacy, {"TERMINATED", "SKIPPED"}))
              if value is not None]
@@ -91,29 +106,50 @@ def _job(run, job_run_id):
                     max(end for end in ends if type(end) is int) * 1000)
 
 
-def _elsewhere(source, job, run):
+def _own_tasks(client, checker, run):
+    """Task run ids of the job run that asks, or nothing when they cannot be told apart."""
+    if not canonical_job_run_id(checker) or checker == str(run.run_id):
+        return frozenset()
+    own = client.jobs.get_run(run_id=int(checker), include_history=True)
+    if str(getattr(own, "run_id", None)) != checker:
+        return frozenset()
+    ids = {checker} | {str(task.run_id) for task in getattr(own, "tasks", None) or ()
+                       if type(getattr(task, "run_id", None)) is int}
+    asked = {str(run.run_id)} | {str(task.run_id) for task in run.tasks}
+    return frozenset() if ids & asked else frozenset(ids)
+
+
+def _elsewhere(source, job, run, own):
     """True when a running statement certainly belongs to something else.
 
-    The task list names only the latest attempt of a task. A statement of an earlier
-    attempt can therefore carry an unknown task run id of the same job.
+    The task list can miss an attempt of a task. A statement of such an attempt carries an
+    unknown task run id of the same job, so the same job alone proves nothing.
     """
     if job is None:
         return getattr(source, "notebook_id", None) is not None
     if getattr(job, "job_run_id", None) is not None:
         return True  # compared with this run already
+    if str(getattr(job, "job_task_run_id", None)) in own:
+        return True
     job_id = getattr(job, "job_id", None)
     return job_id is not None and str(job_id) != str(getattr(run, "job_id", None))
 
 
-def _statements(client, run, job_run_id, now_ms):
-    """State of every statement the tasks of the run sent, or why that is not known."""
+def _statements(client, run, job_run_id, now_ms, own, running):
+    """State of every statement the tasks of the run sent, or why that is not known.
+
+    ``running`` keeps every statement that any attempt saw running: OUTSTANDING when it belongs
+    to the run, UNVERIFIED when its origin is unknown. Each has to be seen as final (or, with an
+    unknown origin, as belonging to something else). Being absent now proves nothing. The whole
+    answer is read before it is judged, so that none of them is missed.
+    """
     from databricks.sdk.service.sql import QueryFilter, TimeRange
     start = getattr(run, "start_time", None)
     if type(start) is not int or start <= 0 or now_ms - start > _HISTORY_MS:
         return UNVERIFIED, "the run is outside the range of the query history"
     started = {str(task.run_id) for task in run.tasks if _started(task)}
     window = QueryFilter(query_start_time_range=TimeRange(start_time_ms=start, end_time_ms=now_ms))
-    seen, token = set(), None
+    seen, live, ended, token, complete = set(), set(), set(), None, False
     for _ in range(_MAX_PAGES):
         page = client.query_history.list(filter_by=window, max_results=1000, page_token=token)
         for query in page.res or ():
@@ -122,24 +158,60 @@ def _statements(client, run, job_run_id, now_ms):
             ids = {str(value) for value in (getattr(job, "job_run_id", None), getattr(job, "job_task_run_id", None))
                    if value is not None}
             final = _text(query.status) in _FINAL_STATEMENTS and getattr(query, "is_final", None) is not False
-            if ids & {job_run_id, *started}:
-                if not final:
-                    return OUTSTANDING, "a statement of the run is not final"
-                seen |= ids
-            elif not final and not _elsewhere(source, job, run):
-                return UNVERIFIED, "a running statement cannot be attributed"
+            name = getattr(query, "query_id", None)
+            ours = bool(ids & {job_run_id, *started})
+            if final:
+                ended.add(name)
+                seen |= ids if ours else set()
+            elif ours:
+                running[name] = OUTSTANDING
+                live.add(name)
+            elif not _elsewhere(source, job, run, own):
+                running.setdefault(name, UNVERIFIED)
+                live.add(name)
+            elif running.get(name) == UNVERIFIED:
+                ended.add(name)
         token = page.next_page_token
         if not token:
-            # Every task reads the guard at least. A task without statements means that the
-            # history is late or not attributed, not that nothing was sent.
-            if started <= seen:
-                return SETTLED, "every statement of every task is final"
-            return UNVERIFIED, "the query history lacks statements of a task"
-    return UNVERIFIED, "the query history is too long to read"
+            complete = True
+            break
+    for name in ended - live:
+        running.pop(name, None)
+    if OUTSTANDING in running.values():
+        return OUTSTANDING, "a statement of the run is not final, or was running and is not shown as final"
+    if running:
+        return UNVERIFIED, "a running statement cannot be attributed"
+    if not complete:
+        return UNVERIFIED, "the query history is too long to read"
+    # Every task reads the guard at least. A task without statements means that the history is
+    # late or not attributed, not that nothing was sent.
+    if started <= seen:
+        return SETTLED, "every statement of every task is final"
+    return UNVERIFIED, "the query history lacks statements of a task"
 
 
-def verify(job_run_id, client=None, clock=time.time):
-    """Collect the evidence for one job run. Never raises for an unavailable service."""
+def verify(job_run_id, client=None, clock=time.time, *, checker=None, sleep=time.sleep):
+    """Evidence for one job run, asked by the job run ``checker``. Asks again while the run
+    has ended but its statements are not shown as final yet.
+
+    A later answer can only complete the proof or show new activity. It never replaces what
+    an earlier one knew by less: a running statement stays outstanding until it is final.
+    """
+    known, running = None, {}
+    for attempt in range(_ATTEMPTS):
+        evidence = _verify(job_run_id, client, clock, checker, running)
+        if evidence.proven or evidence.job == ACTIVE:
+            return evidence
+        if known is not None and (evidence.job != TERMINATED or known.statements == OUTSTANDING):
+            evidence = known
+        if evidence.job != TERMINATED or attempt == _ATTEMPTS - 1:
+            return evidence
+        known = evidence
+        sleep(_PAUSE_SECONDS)
+
+
+def _verify(job_run_id, client, clock, checker, running):
+    """Never raises for an unavailable service."""
     if not canonical_job_run_id(job_run_id):
         return Evidence(UNVERIFIED, UNVERIFIED, "not a canonical job run id")
     try:
@@ -159,7 +231,11 @@ def verify(job_run_id, client=None, clock=time.time):
     if evidence.job != TERMINATED:
         return evidence
     try:
-        statements, detail = _statements(client, run, job_run_id, int(clock() * 1000))
+        own = _own_tasks(client, checker, run)
+    except Exception:
+        own = frozenset()  # then the statements of the asking run count as unattributed
+    try:
+        statements, detail = _statements(client, run, job_run_id, int(clock() * 1000), own, running)
     except Exception as exc:
         statements, detail = UNVERIFIED, f"no answer from the query history ({type(exc).__name__})"
     return Evidence(TERMINATED, statements, detail, evidence.ended_at_us)

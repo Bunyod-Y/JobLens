@@ -49,6 +49,12 @@ class PublisherGuard(ABC):
         """Give up ownership held by exactly this claim."""
 
     @abstractmethod
+    def unresolved_writes(self) -> tuple:
+        """Ids of writes of this adapter that raised and may still take effect. Empty when every
+        failed write is known to have landed or to be dead. The publisher never gives up its
+        guard while one is left. A wrapper must pass the answer of the inner adapter on."""
+
+    @abstractmethod
     def inspect(self) -> dict:
         """Current owner evidence for operators."""
 
@@ -71,6 +77,9 @@ class LocalPublisherGuard(PublisherGuard):
         self._lock = self._directory / ".jl-guard.lock"
         self._staging = self._directory / _localfs.STAGING
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def unresolved_writes(self):
+        return ()  # local writes are synchronous: one that raised is over
 
     @classmethod
     def provision(cls, directory, clock=None):

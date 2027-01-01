@@ -23,9 +23,10 @@ disambiguation pairs, and SCD2 business/technical change sequences.
 """
 
 import sys
+from pathlib import Path
 
 sys.dont_write_bytecode = True  # /Workspace is read-only for __pycache__
-sys.path.insert(0, "/Workspace/Users/bunyodyokubov3102@gmail.com/JobLens")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # this checkout first
 
 from data_platform.ingestion.ingestion_service import run_ingestion
 from data_platform.ingestion.mock_adapter import MockAdapter

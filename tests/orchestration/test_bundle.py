@@ -53,7 +53,7 @@ class Definition(unittest.TestCase):
     def test_retries_are_explicit(self):
         self.assertEqual({name: task["max_retries"] for name, task in self.tasks.items()}, {
             "open_execution": 1, "ingest_bronze": 2, "transform_silver": 2, "build_gold": 0,
-            "rehearse_publication": 1, "close_execution": 1})
+            "rehearse_publication": 0, "close_execution": 1})
         for name, task in self.tasks.items():
             with self.subTest(task=name):
                 self.assertIs(task["disable_auto_optimization"], True)

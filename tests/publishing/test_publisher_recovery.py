@@ -94,6 +94,9 @@ class FaultyRegistry(PublicationRegistry):
     def list(self):
         return self._run("list")
 
+    def unresolved_writes(self):
+        return self.inner.unresolved_writes()
+
 
 class StuckGuard(PublisherGuard):
     """A guard whose release fails, as a guard store that became unreachable would."""
@@ -119,6 +122,9 @@ class StuckGuard(PublisherGuard):
 
     def force_release(self, **evidence):
         return self.inner.force_release(**evidence)
+
+    def unresolved_writes(self):
+        return self.inner.unresolved_writes()
 
 
 def world(test, live=0):
