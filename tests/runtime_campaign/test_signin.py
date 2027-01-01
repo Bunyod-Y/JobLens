@@ -149,6 +149,45 @@ class NoAnswer(CampaignCase):
         return NS(job_id=5, tasks=[], start_time=1, end_time=2, repair_history=list(repairs),
                   state=NS(life_cycle_state=state, result_state=result))
 
+    def test_no_answer_classes(self):
+        self.assertEqual(real.NO_ANSWER, {
+            "PermissionDenied", "Unauthenticated", "TooManyRequests",
+            "InternalError", "TemporarilyUnavailable", "DeadlineExceeded",
+        })
+        ask = self.databricks()._ask
+        with self.assertRaises(driver.StepPaused):
+            ask(mock.Mock(side_effect=self.failure("DatabricksError")))
+        missing = self.failure("NotFound")
+        with self.assertRaises(type(missing)) as caught:
+            ask(mock.Mock(side_effect=missing))
+        self.assertIs(caught.exception, missing)
+
+    def test_unanswered_reads_pause(self):
+        def pages(**kwargs):
+            # The SDK sends the request only when the iterator is consumed.
+            yield from request(**kwargs)
+
+        request = mock.Mock(side_effect=self.failure("TemporarilyUnavailable"))
+        found = self.databricks()
+        found._client.jobs.list = pages
+        with self.subTest(call="list"), self.assertRaises(driver.StepPaused):
+            found._id()
+
+        found = self.databricks(get=lambda job_id: NS(settings=NS()), list_runs=pages,
+                                get_run=lambda **kwargs: self.job_run())
+        with self.subTest(call="list_runs"), self.assertRaises(driver.StepPaused):
+            found.job()
+
+        found._client.files = NS(download=lambda path: NS(contents=NS(read=request)))
+        with self.subTest(call="read"), self.assertRaises(driver.StepPaused):
+            found.latest_health()
+
+        found._client.query_history = NS(list=request)
+        sql = NS(QueryFilter=NS, TimeRange=NS)
+        with mock.patch.dict(sys.modules, {"databricks.sdk.service.sql": sql}), \
+                self.subTest(call="query_history"), self.assertRaises(driver.StepPaused):
+            found.statements("3")
+
     def test_only_missing_answers_pause(self):
         ask = self.databricks()._ask
         silent = [self.failure(name) for name in (*real.NO_ANSWER, "DatabricksError")]  # the bare class: for example 502
@@ -213,6 +252,20 @@ class NoAnswer(CampaignCase):
         found = self.databricks(get=mock.Mock(side_effect=self.failure("TemporarilyUnavailable")))
         with self.assertRaises(driver.StepPaused):
             found.status()
+
+    def test_status_pauses_without_health(self):
+        settings = NS(tasks=[], schedule=NS(pause_status="PAUSED"))
+        found = self.databricks(get=lambda job_id: NS(settings=settings), list_runs=lambda **kwargs: [])
+        download = mock.Mock(side_effect=self.failure("TemporarilyUnavailable"))
+        found._client.files = NS(download=download)
+        with mock.patch.object(real.ops_status, "inspect_status"), self.assertRaises(driver.StepPaused):
+            found.status()
+        download.assert_called_once()
+
+    def test_non_repeatable_steps(self):
+        self.assertCountEqual(steps.NOT_REPEATABLE, [
+            "probes_provision", "probes_compatibility", "probes_contention",
+        ])
 
     def test_a_lost_spark_session_pauses_every_step_that_can_be_repeated(self):
         for name in [spec.name for spec in driver.STEPS]:
