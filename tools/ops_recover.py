@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import time
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -33,6 +34,18 @@ SCOPE, = context.SCOPES.values()
 
 class Refusal(Exception):
     """Only fixed, public messages may reach the console."""
+
+
+class OtherJob(Refusal):
+    pass
+
+
+def report(*parts):
+    text = " ".join(map(str, parts))
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        print(text.encode("ascii", "backslashreplace").decode("ascii"))
 
 
 def require(condition, message):
@@ -64,7 +77,7 @@ def session(profile):
         try:
             spark.stop()
         except BaseException as exc:
-            print("Session stop failed", type(exc).__name__)
+            report("Session stop failed", type(exc).__name__)
 
 
 def job_id(jobs):
@@ -84,7 +97,7 @@ def repairs(run):
         kind = status.value(item.type)
         require(kind in ("ORIGINAL", "REPAIR"), "ambiguous repair history")
         if kind == "REPAIR":
-            require(type(item.id) is int and item.id > 0, "missing repair id")
+            require(type(getattr(item, "id", None)) is int and item.id > 0, "missing repair id")
             result.append(item)
     return result
 
@@ -98,7 +111,9 @@ def lookup(jobs, job, number):
         return None
     except Exception as exc:
         raise Refusal(f"Jobs get_run unavailable ({type(exc).__name__})") from None
-    require(type(run.run_id) is int and run.job_id == job and run.run_id == int(number), "other job or run")
+    if run.job_id != job:
+        raise OtherJob("other job: run belongs to a different job ID")
+    require(type(run.run_id) is int and run.run_id == int(number), "other job or run")
     require(not getattr(run, "next_page_token", None), "incomplete run history")
     return run
 
@@ -111,7 +126,7 @@ def history(run):
 
 def evidence(client, number):
     answer = tm.verify(number, client=client)
-    print(answer.job, answer.statements, answer.detail)
+    report(answer.job, answer.statements, answer.detail)
     return answer
 
 
@@ -125,6 +140,11 @@ def proven(answer, statement):
     """Same two exceptions as stages._require_ended, without a checking job."""
     return answer.proven or (statement is not None and eligible(answer) and (
         answer.job == tm.NOT_FOUND or statement["at_us"] > answer.ended_at_us))
+
+
+def guard_covered(guard, answer, statement):
+    cutoff = statement["at_us"] if answer.job == tm.NOT_FOUND else answer.ended_at_us
+    return type(cutoff) is int and guard.acquired <= cutoff
 
 
 def observed_run(client, job, number):
@@ -300,30 +320,55 @@ def receipt_folder(args, approval):
     return folder
 
 
-def send(folder, receipt, write, success):
-    """Reserve a new file before crossing the write boundary. Never retry the operation."""
+def complete_receipt(path, receipt):
+    # Keep the flushed unknown receipt intact until its replacement is complete.
+    temporary = path.with_suffix(".tmp")
+    stream = temporary.open("x", encoding="utf-8")
+    try:
+        with stream:
+            json.dump(receipt, stream, indent=2)
+        # Windows can briefly deny replacement while the new receipt is open
+        # in another process. Retry only the local rename, never the operation.
+        for delay in (0.02, 0.05, 0.1):
+            try:
+                temporary.replace(path)
+                return
+            except PermissionError:
+                time.sleep(delay)
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def send(args, folder, receipt, write, success):
+    """Remember the outcome across reporting, session cleanup and interrupts."""
     path = folder / (uuid4().hex + ".json")
-    result = None
+    receipt.update(utc=now().isoformat(), result="unknown")
     try:
         with path.open("x", encoding="utf-8") as stream:
-            receipt["utc"] = now().isoformat()
-            with delta._unlogged():
-                try:
-                    write()
-                    result = success
-                except BaseException as exc:
-                    result = "unknown"
-                    receipt["error"] = type(exc).__name__
-            json.dump(dict(receipt, result=result), stream, indent=2)
-    except BaseException as exc:
-        if result is None:
-            raise Refusal("cannot prepare receipt or write") from None
-        print("Receipt failed", type(exc).__name__)
-    if result == "unknown":
-        print("outcome unknown: run inspect, do not repeat", receipt["error"])
-        return 2
-    print(result)
-    return 0
+            json.dump(receipt, stream, indent=2)
+            stream.flush()
+    except OSError:
+        raise Refusal("cannot prepare receipt") from None
+    with delta._unlogged():
+        args.outcome = 2
+        try:
+            write()
+        except BaseException as exc:
+            receipt["error"] = type(exc).__name__
+        else:
+            args.outcome = 0
+            receipt["result"] = success
+    try:
+        complete_receipt(path, receipt)
+    except BaseException:
+        report("Receipt", path.name, "must be completed by hand. Result", receipt["result"])
+    if args.outcome:
+        report("outcome unknown: run inspect, do not repeat", receipt["error"])
+    else:
+        report(success)
+    return args.outcome
 
 
 def recheck(client, job, number, seen):
@@ -345,6 +390,7 @@ def release(args, client, job, run, seen, answer, spark):
     require(row.config_sha256 == SCOPE.digest(), "scope changed. " + PAUSE)
     statement = store.termination_statement(args.job_run)
     require(proven(answer, statement), "end not proven")
+    require(guard_covered(guard, answer, statement), "guard taken after the run ended. " + PAUSE)
     gen = generation(store, row)
     validate(parameters(row, gen[0]), args.job_run, row.execution_id)
     record = (delta.DeltaPublicationRegistry(spark).get(snapshot_id(row.gold_run_id))
@@ -363,8 +409,8 @@ def release(args, client, job, run, seen, answer, spark):
 
     approval = f"RELEASE {kind.upper()} GENERATION {guard.generation} JOB RUN {args.job_run}"
     if not args.execute:
-        print("Dry run.", approval)
-        print("After confirmed release.", after_release(kind, args.profile, row, run, gen, is_dead(record, now())))
+        report("Dry run.", approval)
+        report("After confirmed release.", after_release(kind, args.profile, row, run, gen, is_dead(record, now())))
         return 0
     folder = receipt_folder(args, approval)
     require(read_guard(spark, kind) == guard, "guard changed")
@@ -376,15 +422,15 @@ def release(args, client, job, run, seen, answer, spark):
     receipt = dict(mode="release", guard=kind, generation=guard.generation, holder=guard.holder,
                    night=row.execution_id, job_run=args.job_run, evidence=asdict(answer),
                    proof="automatic" if answer.proven else "operator statement")
-    code = send(folder, receipt, write, "released")
+    code = send(args, folder, receipt, write, "released")
     if code:
         try:
             current = read_guard(spark, kind)
-            print(kind, current.generation, "held" if current.holder else "free")
+            report(kind, current.generation, "held" if current.holder else "free")
         except BaseException as exc:
-            print("Guard unreadable", type(exc).__name__)
+            report("Guard unreadable", type(exc).__name__)
     else:
-        print("Next step:", after_release(kind, args.profile, row, run, gen, is_dead(record, now())))
+        report("Next step:", after_release(kind, args.profile, row, run, gen, is_dead(record, now())))
     return code
 
 
@@ -412,7 +458,7 @@ def record(args, client, job, seen, answer, spark):
                           operator=args.operator, approval=args.driver_approval)
         require(all(text.strip() for text in references.values()), "blank termination reference")
         if proven(answer, store.termination_statement(number)):
-            print("No statement needed.")
+            report("No statement needed.")
             return 0
         require(answer.job == tm.NOT_FOUND or epoch_micros(now()) > answer.ended_at_us, "end in future")
         approval = f"RECORD TERMINATION {number}"
@@ -422,7 +468,7 @@ def record(args, client, job, seen, answer, spark):
             store.record_termination(number, **references, terminated=True, outstanding_statements=0)
 
     if not args.execute:
-        print("Dry run.", approval)
+        report("Dry run.", approval)
         return 0
     folder = receipt_folder(args, approval)
     require(store.guard() == guard, "guard changed")
@@ -430,9 +476,9 @@ def record(args, client, job, seen, answer, spark):
         require([r.execution_id for r in store.unfinished() if r.job_run_id == number] == nights,
                 "unfinished night changed")
     recheck(client, job, args.job_run, seen)
-    code = send(folder, receipt, write, "recorded")
+    code = send(args, folder, receipt, write, "recorded")
     if not code:
-        print("Next step: run inspect again.")
+        report("Next step: run inspect again.")
     return code
 
 
@@ -446,6 +492,8 @@ class View:
     gold: list
     failures: list
     today: dict
+    complete_dates: set
+    gold_started: int | None
     records: dict
     live_id: str
     generations: dict
@@ -457,18 +505,17 @@ def publications(spark, at):
     records = {r.snapshot_id: r for r in entries}
     require(len(records) == len(entries), "duplicate publication")
     published = [r for r in entries if r.status == "PUBLISHED"]
-    print("Published", [(r.snapshot_id, r.expires_at) for r in published])
+    report("Published", [(r.snapshot_id, r.expires_at) for r in published])
     try:
         pointer = control.storage.read(storage_key(POINTER_PATH)).data
     except ObjectNotFound:
-        print("data/current.json absent")
+        report("data/current.json absent")
         return records, None
     sid = JsonSnapshotExporter().pointer_snapshot_id(pointer)
     record = records.get(sid)
-    print("data/current.json", sid, "expires", json.loads(pointer)["expires_at"])
+    report("data/current.json", sid, "expires", json.loads(pointer)["expires_at"])
     if (record and record.status == "PUBLISHED" and not record.withdrawal and not is_dead(record, at)
             and sha256_hex(pointer) == record.artifacts[POINTER_PATH]["sha256"]):
-        require(len(published) == 1, "ambiguous live publication")
         return records, sid
     return records, None
 
@@ -482,9 +529,10 @@ def read_view(spark, at):
 
     def show(name, gen, holder, acquired):
         age = "free" if acquired is None else f"{(epoch_micros(at) - acquired) / 3.6e9:.2f}h"
-        print(name, "generation", gen, "holder", holder, "age", age)
+        report(name, "generation", gen, "holder", holder, "age", age)
 
     show("admission", admission.generation, admission.execution_id, stamp["acquired"])
+    report("Admission job run", admission.job_run_id)
     guards = {kind: read_guard(spark, kind) for kind in ("gold", "publisher")}
     for kind, guard in guards.items():
         holder = guard.holder
@@ -497,16 +545,27 @@ def read_view(spark, at):
     runs = store.open_runs(SCOPE)
     gold = [(r["started_us"], store.find_by_run(r["run_id"])) for r in runs if r["role_id"] == "gold"]
     failures = store.unreviewed_failures(SCOPE)
-    print("Newest night", latest and (latest.execution_id, latest.logical_date, latest.label,
+    report("Newest night", latest and (latest.execution_id, latest.logical_date, latest.label,
                                        latest.status, latest.job_run_id, latest.error_code))
-    print("Unfinished nights", [(r.execution_id, r.status, r.job_run_id) for r in unfinished])
-    print("Unfinished runs", [(r["run_id"], r["role_id"], r["status"]) for r in runs])
-    print("Unreviewed Bronze failures", failures)
+    report("Unfinished nights", [(r.execution_id, r.status, r.job_run_id) for r in unfinished])
+    report("Unfinished runs", [(r["run_id"], r["role_id"], r["status"]) for r in runs])
+    report("Unreviewed Bronze failures", failures)
     records, live = publications(spark, at)
     table = inputs.table("metadata", "pipeline_executions")
-    rows = spark.sql(f"SELECT label, status FROM {table} WHERE scope_id = :scope AND logical_date = :day",
-                     args={"scope": SCOPE.scope_id, "day": at.astimezone(status.TASHKENT).date().isoformat()})
-    today = {r["label"]: r["status"] for r in rows.collect()}
+    today_local = at.astimezone(status.TASHKENT).date()
+
+    # A late daily start can still be in its grace period after midnight.
+    rows = spark.sql(f"SELECT logical_date, label, status FROM {table} WHERE scope_id = :scope "
+                     "AND logical_date BETWEEN :first AND :today",
+                     args={"scope": SCOPE.scope_id, "first": (today_local - timedelta(days=2)).isoformat(),
+                           "today": today_local.isoformat()}).collect()
+    today = {r["label"]: r["status"] for r in rows if r["logical_date"] == today_local.isoformat()}
+    complete_dates = {r["logical_date"] for r in rows if r["status"] == state.COMPLETE}
+    gold_started = None
+    if latest and latest.error_code == "gold_not_ready" and latest.gold_run_id:
+        stage = store.stage_run(latest.gold_run_id)
+        if stage:
+            gold_started = stage["started_us"]
     candidates = [latest, *unfinished, *(row for _, row in gold)]
     distinct = {r.execution_id: r for r in candidates if r and r.status != state.COMPLETE}
     generations = {key: generation(store, row) for key, row in distinct.items()}
@@ -514,7 +573,8 @@ def read_view(spark, at):
     require(store.guard() == admission, "admission changed")
     require(all(read_guard(spark, kind) == guard for kind, guard in guards.items()), "guard changed")
     admitted = None if admission.free else store.find(admission.execution_id)
-    return View(admission, admitted, guards, latest, unfinished, gold, failures, today, records, live, generations)
+    return View(admission, admitted, guards, latest, unfinished, gold, failures, today,
+                complete_dates, gold_started, records, live, generations)
 
 
 def decision(view, at):
@@ -555,6 +615,8 @@ def decision(view, at):
     if latest and latest.status == state.FAILED:
         return 10, latest
     if latest and latest.status == state.COMPLETE:
+        if sum(r.status == "PUBLISHED" for r in view.records.values()) > 1:
+            return 2, None
         if latest.gold_run_id and snapshot_id(latest.gold_run_id) == view.live_id:
             return 11, latest
         return 12, latest
@@ -563,8 +625,19 @@ def decision(view, at):
 
 def run_parameters(run):
     items = run.job_parameters
-    params = {item.name: item.value for item in items}
-    require(len(items) == len(params) and set(params) == {"scope", "logical_date", "label", "generation"},
+    params = {}
+    for item in items:
+        value = getattr(item, "value", None)
+        if value is None:
+            default = getattr(item, "default", None)
+            if isinstance(default, str) and "{{" not in default:
+                value = default
+        params[item.name] = value
+    require(len(items) == len(params), "duplicate run parameters")
+    if not params.get("logical_date"):
+        require(type(run.start_time) is int and run.start_time > 0, "missing run start")
+        params["logical_date"] = datetime.fromtimestamp(run.start_time // 1000, status.TASHKENT).date().isoformat()
+    require(set(params) == {"scope", "logical_date", "label", "generation"},
             "ambiguous run parameters")
     return params
 
@@ -583,7 +656,11 @@ def advise(view, index, row, profile, at, job, missed, run, answer, number):
     if index == 9:
         return f"Inspect Bronze failure {view.failures[0]}, then record review."
     if index == 11:
-        return start(True) if missed and state.COMPLETE not in view.today.values() else "Nothing to do."
+        if missed is None:
+            return PAUSE
+        if not missed or today.isoformat() in view.complete_dates or missed.date().isoformat() in view.complete_dates:
+            return "Nothing to do."
+        return start(at.astimezone(status.TASHKENT).time() >= missed.time())
     if index == 12:
         return "Nothing blocks the next night. " + start()
     if index == 13:
@@ -598,24 +675,30 @@ def advise(view, index, row, profile, at, job, missed, run, answer, number):
         return PAUSE
     impossible = run is None
     if index == 7 and run:
-        original = run_parameters(run)
+        fix = False
+        if row:
+            gen, fix = view.generations.get(row.execution_id, (max(row.generations.values(), default=0), False))
+            original = parameters(row, gen)
+        else:
+            original = run_parameters(run)
         parsed = validate(original, number, view.admission.execution_id)
         if parsed.logical_date > today and not row:
             return PAUSE
         impossible = not row and parsed.logical_date < today - timedelta(days=1)
         if not impossible:
-            if row and row.execution_id in view.generations:
-                gen, fix = view.generations[row.execution_id]
-                original["generation"] = str(gen)
-                validate(original, number, view.admission.execution_id)
-                return repair(profile, run, original, fix)
-            return repair(profile, run, original)
+            return repair(profile, run, original, fix)
     # A settled FAILED night with free admission leaves no owner to take over
     # and cannot be the subject of a termination statement.
     if index in (3, 4, 7, 8) or (index == 5 and row.status in OPEN):
-        proof = proven(answer, view.admission.reviews.get("job_run:" + number))
+        statement = view.admission.reviews.get("job_run:" + number)
+        proof = proven(answer, statement)
+        if index in (3, 4) and (answer.ended_at_us is not None or proof):
+            if not guard_covered(view.guards["gold" if index == 3 else "publisher"], answer, statement):
+                return PAUSE
         if not proof and (index in (3, 4, 5) or impossible):
-            return "Use record termination with Driver approval, then run inspect again." if eligible(answer) else WAIT
+            if eligible(answer):
+                return f"Use record termination with Driver approval for --job-run {number}, then run inspect again."
+            return PAUSE
         if index in (7, 8) and impossible:
             return start()
     if index == 5:
@@ -634,8 +717,12 @@ def advise(view, index, row, profile, at, job, missed, run, answer, number):
                 + after_release(kind, profile, row, run, gen, dead))
     if index == 10:
         cause = row.error_code
-        if cause == "gold_not_ready" and run and repairs(run):
-            return f"{cause} persists. " + start()
+        attempts = repairs(run) if cause == "gold_not_ready" and run else []
+        if attempts:
+            if not view.gold_started or any(not item.start_time for item in attempts):
+                return PAUSE
+            if any(item.start_time * 1000 > view.gold_started for item in attempts):
+                return f"{cause} persists. " + start()
         if not run:
             return f"{cause}. " + start()
         prefix = "Repair once. " if cause == "gold_not_ready" else "Fix the cause first, then repair or wait. "
@@ -650,25 +737,27 @@ def inspect(args, client):
         with session(args.profile) as spark:
             view = read_view(spark, at)
     except Exception as exc:
-        print("Inspection incomplete", type(exc).__name__)
-        print("Next step:", PAUSE)
+        report("Inspection incomplete", type(exc).__name__)
+        report("Next step:", PAUSE)
         return 1
     try:
         jobs = client.jobs
         job = job_id(jobs)
         schedule = jobs.get(job_id=job).settings.schedule
         pause = status.value(schedule.pause_status)
-        print("Job", job, "schedule", pause, getattr(schedule, "quartz_cron_expression", None),
+        report("Job", job, "schedule", pause, getattr(schedule, "quartz_cron_expression", None),
               getattr(schedule, "timezone_id", None))
         require(pause in ("PAUSED", "UNPAUSED"), "schedule unavailable")
         running = active(jobs, job)
-        print("Active runs present", running)
+        report("Active runs present", running)
         missed = False
         if pause == "UNPAUSED":
             level, message = status.scheduled_start(jobs, job, schedule, at)
-            print(level, message)
-            require(level != "UNKNOWN", "schedule unknown")
-            missed = level == "CRITICAL"
+            report(level, message)
+            if level == "UNKNOWN":
+                missed = None
+            elif level == "CRITICAL":
+                missed = status.planned_start(schedule, at)
         index, row = decision(view, at)
         admission = view.admission
         pending = view.unfinished[-1] if view.unfinished else None
@@ -682,21 +771,35 @@ def inspect(args, client):
         if number:
             run, _, answer = observed_run(client, job, number)
             if run is not None:
-                print("Job run", number, "repairs", [item.id for item in repairs(run)])
-            require(answer.job != tm.UNVERIFIED, "incomplete Jobs answer")
+                report("Job run", number, "repairs", [item.id for item in repairs(run)])
             running |= answer.job == tm.ACTIVE or answer.statements == tm.OUTSTANDING
+        if index == 7 and not running:
+            for other in sorted({night.job_run_id for night in view.unfinished} - {number}):
+                _, _, prior = observed_run(client, job, other)
+                if prior.job == tm.ACTIVE or prior.statements == tm.OUTSTANDING:
+                    running = True
+                    break
+                if not proven(prior, admission.reviews.get("job_run:" + other)):
+                    index = 2
         if running:
-            print("Next step:", WAIT)
+            report("Next step:", WAIT)
             return 0
+    except OtherJob as exc:
+        if running:
+            report("Next step:", WAIT)
+            return 0
+        report(exc)
+        report("Next step:", PAUSE)
+        return 1
     except Exception:
-        print("Next step:", WAIT)
+        report("Next step:", WAIT)
         return 1
     try:
         step = advise(view, index, row, args.profile, at, job, missed, run, answer, number)
     except Exception:
-        print("Next step:", PAUSE)
+        report("Next step:", PAUSE)
         return 1
-    print("Next step:", step)
+    report("Next step:", step)
     return 0
 
 
@@ -738,6 +841,7 @@ def parse(argv):
 
 
 def main(argv=None):
+    args = None
     try:
         args = parse(argv)
         inputs.isolated()
@@ -745,7 +849,7 @@ def main(argv=None):
             client = client_for(args.profile)
         except Exception:
             if args.mode == "inspect":
-                print("Next step:", WAIT)
+                report("Next step:", WAIT)
                 return 1
             raise Refusal("Jobs client unavailable") from None
         if args.mode == "evidence":
@@ -758,18 +862,27 @@ def main(argv=None):
         if args.job_run:
             run, seen, answer = checked_run(client, job, args.job_run)
             if args.mode == "record" and answer.proven:
-                print("No statement needed.")
+                report("No statement needed.")
                 return 0
         with session(args.profile) as spark:
             if args.mode == "release":
                 return release(args, client, job, run, seen, answer, spark)
             return record(args, client, job, seen, answer, spark)
-    except Refusal as exc:
-        print("Refused:", exc)
     except BaseException as exc:
+        outcome = getattr(args, "outcome", None)
+        if outcome is not None:
+            try:
+                report("outcome unknown: run inspect, do not repeat" if outcome else
+                       "Write confirmed. Run inspect again.")
+            except BaseException:
+                pass  # Even a broken output stream cannot undo the write.
+            return outcome
         if isinstance(exc, SystemExit) and exc.code == 0:
             return 0
-        print("Refused: incomplete evidence or service unavailable", type(exc).__name__)
+        if isinstance(exc, Refusal):
+            report("Refused:", exc)
+        else:
+            report("Refused: incomplete evidence or service unavailable", type(exc).__name__)
     return 1
 
 

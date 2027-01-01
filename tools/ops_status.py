@@ -49,20 +49,27 @@ def alert_count(settings):
 TASHKENT = timezone(timedelta(hours=5))
 
 
-def scheduled_start(jobs, job_id, schedule, now):
-    """Check only the latest daily start whose grace period has elapsed."""
+def planned_start(schedule, now):
+    """Latest daily start whose grace period has elapsed, in Tashkent."""
     cron = getattr(schedule, "quartz_cron_expression", None)
     match = isinstance(cron, str) and re.fullmatch(r"([0-9]{1,2}) ([0-9]{1,2}) ([0-9]{1,2}) [*] [*] [?]", cron)
     if not match or getattr(schedule, "timezone_id", None) != "Asia/Tashkent":
-        return "UNKNOWN", "schedule not understood"
+        return None
     second, minute, hour = map(int, match.groups())
     cutoff = now.astimezone(TASHKENT) - timedelta(minutes=30)
     try:
         planned = cutoff.replace(hour=hour, minute=minute, second=second, microsecond=0)
     except ValueError:
-        return "UNKNOWN", "schedule not understood"
+        return None
     if planned > cutoff:
         planned -= timedelta(days=1)
+    return planned
+
+
+def scheduled_start(jobs, job_id, schedule, now):
+    planned = planned_start(schedule, now)
+    if planned is None:
+        return "UNKNOWN", "schedule not understood"
     since = int((planned - timedelta(minutes=1)).timestamp()) * 1000
     runs = jobs.list_runs(job_id=job_id, start_time_from=since)
     for count, run in enumerate(islice(runs, 101), 1):

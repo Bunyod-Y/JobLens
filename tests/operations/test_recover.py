@@ -7,6 +7,7 @@ from itertools import product
 import json
 import logging
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace as NS
 import unittest
@@ -16,7 +17,7 @@ from uuid import uuid4
 from data_platform.orchestration import stages, termination as tm
 from tests.orchestration import durable_support as durable
 from tests.orchestration.support import NOW, SCOPE, micros
-from tests.orchestration.test_termination import (Client, END, NOW_S, NotFound, job_run, part, sdk, statement)
+from tests.orchestration.test_termination import (Client, NotFound, job_run as make_run, part, sdk, statement)
 from tools import ops_recover as ops
 
 
@@ -43,6 +44,8 @@ class Spark(durable.NightSpark):
             fault = write and self.failure
             if fault:
                 self.used = True
+                if fault == "interrupt":
+                    raise KeyboardInterrupt()
                 if fault == "before":
                     self.lost.append((text, args))
                 else:
@@ -63,9 +66,21 @@ PUBLISHER = "RELEASE PUBLISHER GENERATION 1 JOB RUN 7"
 RECORD = "RECORD TERMINATION 7"
 
 
+# The scripted stages take six minutes. Inspect after the run ends.
+START = micros(NOW + timedelta(hours=10, minutes=-1)) // 1000
+END = START + 10 * 60_000
+
+
+def job_run(**kwargs):
+    run = make_run(start=START, end=END, **kwargs)
+    for task in run.tasks:
+        task.end_time = END
+    return run
+
+
 def repair(key=42):
-    item = part()
-    item.id, item.type, item.start_time = key, "REPAIR", micros(NOW) // 1000 + 500000
+    item = part(end=END)
+    item.id, item.type, item.start_time = key, "REPAIR", END - 1000
     return item
 
 
@@ -77,10 +92,10 @@ class Recovery(unittest.TestCase):
         self.enterContext(patch.object(durable, "NightSpark", Spark))
         self.enterContext(patch.object(ops, "client_for", lambda profile: self.client))
         self.connect = self.enterContext(patch.object(ops, "connect", side_effect=lambda profile: self.spark))
-        self.enterContext(patch.object(ops, "now", lambda: self.w.now))
+        self.enterContext(patch.object(ops, "now", lambda: self.w.now + timedelta(minutes=10)))
         verify = tm.verify
         self.enterContext(patch.object(tm, "verify", lambda number, client: verify(
-            number, client=client, clock=lambda: NOW_S, sleep=lambda _: None)))
+            number, client=client, clock=lambda: ops.now().timestamp(), sleep=lambda _: None)))
         self.fresh()
 
     def fresh(self):
@@ -97,7 +112,7 @@ class Recovery(unittest.TestCase):
         self.folder.mkdir()
         self.secret = uuid4().hex
 
-    def call(self, args, code=0, approval=None, folder=None, writes=0):
+    def call(self, args, code=0, approval=None, folder=None, writes=0, incomplete=False):
         argv = ["--profile", "test", *args]
         if approval is not None:
             argv += ["--execute", "--approval", approval, "--receipts", str(folder or self.folder)]
@@ -116,7 +131,7 @@ class Recovery(unittest.TestCase):
             data = created.pop().read_text()
             self.assertNotIn(self.secret, data)
             self.receipt = json.loads(data)
-            self.assertEqual(self.receipt["result"], "unknown" if code == 2 else
+            self.assertEqual(self.receipt["result"], "unknown" if code == 2 or incomplete else
                              "recorded" if args[0] == "record" else "released")
         if args == INSPECT:
             self.assertEqual(text.count("Next step:"), 1, text)
@@ -141,7 +156,8 @@ class Recovery(unittest.TestCase):
             self.w.script["gold"] = ["CRASH"]
             self.assertIn("build_gold", self.w.night(job="7"))
             self.w.hold_gold(self.w.row().gold_run_id)
-            self.spark.run("UPDATE metadata_gold_writer_guard SET owner=:v", v=self.secret)
+            self.spark.run("UPDATE metadata_gold_writer_guard SET owner=:v, acquired_at=:a",
+                           v=self.secret, a=micros(self.w.now))
         else:
             self.spark.fault = {2: "kill after"}
             with self.assertRaises(durable.Killed):
@@ -247,6 +263,11 @@ class Recovery(unittest.TestCase):
         key = self.w.row().bronze_run_id
         return ["record", "review", "--run", key, "--note", "checked", "--start-compute"], "RECORD REVIEW " + key
 
+    def checkout(self):
+        root = self.w.folder / "checkout"
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        return root
+
     def test_execute_gates_and_races(self):
         for mode in ("gold", "termination", "review"):
             self.fresh()
@@ -259,7 +280,7 @@ class Recovery(unittest.TestCase):
                     self.client.pages = [[]]
             self.refuse("approval", args + ["--execute", "--receipts", str(self.folder)], None)
             self.refuse("approval", args, approval.lower())
-            self.refuse("receipts inside", args, approval, Path.cwd())
+            self.refuse("receipts inside", args, approval, self.checkout())
             self.refuse("receipts folder", args + ["--execute"], None)
             with patch.object(ops, "now", return_value=NOW.replace(hour=0) + timedelta(days=2)):
                 self.refuse("quiet time", args, approval)
@@ -498,7 +519,8 @@ class Recovery(unittest.TestCase):
 
     def test_receipt_collision_and_link_to_checkout(self):
         self.hold()
-        with patch.object(ops.Path, "resolve", return_value=Path.cwd()):
+        root = self.checkout()
+        with patch.object(ops.Path, "resolve", return_value=root):
             self.refuse("receipts inside")
         with patch.object(ops, "uuid4", return_value=NS(hex="existing")):
             path = self.folder / "existing.json"
@@ -570,7 +592,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.w.night(job="7"), {})
         self.w.store.acquire(self.w.store.guard(), self.w.row().execution_id, "7")
         self.client.run.job_parameters = []
-        self.inspect(ops.PAUSE, 1)
+        self.inspect("repair-run")
         self.client.run.job_parameters = [NS(name=k, value=v) for k, v in ops.parameters(self.w.row(), 0).items()]
         self.inspect("repair-run")
         self.w.store.save(self.w.row(), status="FAILED", error_code="publication_not_live")
@@ -583,7 +605,7 @@ class Recovery(unittest.TestCase):
         self.inspect(ops.PAUSE)
         self.schedule.pause_status = "UNPAUSED"
         self.schedule.timezone_id = "UTC"
-        self.inspect(ops.WAIT, 1)
+        self.inspect(ops.PAUSE)
 
     def test_terminal_dead_snapshot_has_no_owner_to_take_over(self):
         self.assertEqual(self.w.night(job="7"), {})
@@ -592,3 +614,339 @@ class Recovery(unittest.TestCase):
         self.client.pages = [[]]
         self.assertIn("Do not repair", self.inspect("run-now"))
         self.refuse("not named", TERM, RECORD)
+
+    def test_guard_younger_than_proof(self):
+        for kind, gone in product(("gold", "publisher"), (False, True)):
+            with self.subTest(kind=kind, gone=gone):
+                self.fresh()
+                self.hold(kind)
+                guard = ops.read_guard(self.spark, kind)
+                self.assertLess(START * 1000, guard.acquired)
+                self.assertLess(guard.acquired, END * 1000)
+                cutoff = END * 1000
+                if gone:
+                    self.client.run = NotFound()
+                    self.call(TERM, approval=RECORD, writes=1)
+                    cutoff = self.w.store.termination_statement("7")["at_us"]
+                table = "gold_writer_guard" if kind == "gold" else "publisher_guard"
+                args = ["release", kind, "--job-run", "7", "--generation", "2", "--start-compute"]
+                approval = f"RELEASE {kind.upper()} GENERATION 2 JOB RUN 7"
+                self.spark.run(f"UPDATE metadata_{table} SET generation=2, acquired_at=:a", a=cutoff + 1)
+                self.assertEqual(self.inspect(ops.PAUSE).strip(), ops.PAUSE)
+                self.refuse("guard taken after the run ended. " + ops.PAUSE, args, approval)
+                self.spark.run(f"UPDATE metadata_{table} SET acquired_at=:a", a=cutoff)
+                self.inspect("release " + kind)
+                self.call(args, approval=approval, writes=1)
+
+    def test_platform_failure(self):
+        for index in (3, 4, 5, 7, 8, 10):
+            with self.subTest(index=index):
+                self.fresh()
+                if index in (3, 4):
+                    self.hold("gold" if index == 3 else "publisher")
+                elif index == 5:
+                    self.hold("publisher")
+                    self.call(["release", "publisher", *RELEASE[2:]], approval=PUBLISHER, writes=1)
+                    self.w.now += timedelta(hours=31)
+                elif index == 7:
+                    self.w.store.acquire(self.w.store.guard(), self.w.execution().execution_id, "7")
+                else:
+                    self.w.script["silver"] = ["CRASH" if index == 8 else "BLOCKED"]
+                    self.w.night(job="7")
+                self.client.run = job_run(legacy="INTERNAL_ERROR", result="FAILED",
+                                          code="CLUSTER_ERROR", kind="CLOUD_FAILURE")
+                if index == 7:
+                    self.defaults()
+                self.inspect(ops.PAUSE if index in (3, 4, 5) else "repair-run")
+                if index == 7:
+                    self.w.now += timedelta(days=2)
+                    self.inspect(ops.PAUSE)
+
+    def defaults(self):
+        self.client.run.job_parameters = [NS(name=k, default=v) for k, v in dict(
+            scope=SCOPE, logical_date="{{job.start_time.iso_date}}", label="scheduled", generation="0").items()]
+
+    def test_scheduled_defaults(self):
+        self.w.store.acquire(self.w.store.guard(), self.w.execution().execution_id, "7")
+        self.defaults()
+        self.client.run.start_time = micros(NOW) // 1000
+        self.assertIn('"logical_date":"2026-12-31"', self.inspect("repair-run"))
+        self.client.run.job_parameters.pop(1)
+        self.inspect("repair-run")
+        self.client.run.start_time -= 86400000
+        self.inspect(ops.PAUSE, 1)
+        self.client.run.start_time += 86400000
+        self.client.run.job_parameters[0].default = "{{scope}}"
+        self.inspect(ops.PAUSE, 1)
+
+    def test_two_published(self):
+        self.w.now -= timedelta(days=1)
+        self.assertEqual(self.w.night(day="2026-12-30", job="6"), {})
+        self.w.now = NOW + timedelta(hours=10)
+        self.spark.fault = {self.spark.count + 9: "kill after"}
+        with self.assertRaises(durable.Killed):
+            self.w.night(job="7")
+        self.assertTrue(self.spark.dead)
+        self.spark.dead, self.spark.fault = False, {}
+        records = ops.delta.DeltaPublicationRegistry(self.spark).list()
+        self.assertEqual(sum(r.status == "PUBLISHED" for r in records), 2)
+        self.inspect("release publisher")
+        self.call(["release", "publisher", "--job-run", "7", "--generation", "2", "--start-compute"],
+                  approval="RELEASE PUBLISHER GENERATION 2 JOB RUN 7", writes=1)
+        self.w.store.save(self.w.row(), status="COMPLETE")
+        self.w.store.release(self.w.store.guard())
+        self.inspect(ops.PAUSE)
+        self.w.now += timedelta(days=2)
+        self.inspect(ops.PAUSE)
+
+    def test_interrupt_after_write(self):
+        self.hold()
+        with patch.object(ops, "after_release", side_effect=KeyboardInterrupt) as fault:
+            text = self.call(RELEASE, approval=GOLD, writes=1)
+        fault.assert_called_once()
+        self.assertNotIn("Refused", text)
+        self.assertIsNone(self.w.store.gold_owner())
+
+    def test_encoding_after_write(self):
+        self.hold()
+        class AsciiOutput(StringIO):
+            def write(self, text):
+                text.encode("ascii")
+                return super().write(text)
+
+        output = AsciiOutput()
+        self.spark.sent.clear()
+        with redirect_stdout(output), patch.object(ops, "after_release", return_value="check \u2603"):
+            code = ops.main(["--profile", "test", *RELEASE, "--execute", "--approval", GOLD,
+                             "--receipts", str(self.folder)])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.spark.sent), 1)
+        self.assertNotIn("Refused", output.getvalue())
+        self.assertIn(r"\u2603", output.getvalue())
+
+    def test_receipt_completion_failure(self):
+        self.hold()
+        original = ops.ownership.Claim.release
+        before = []
+
+        def release(claim, spark):
+            path, = self.folder.glob("*.json")
+            before.append(json.loads(path.read_text()))
+            original(claim, spark)
+
+        with patch.object(ops.ownership.Claim, "release", release), patch.object(
+                Path, "replace", side_effect=OSError(self.secret)) as fault:
+            text = self.call(RELEASE, approval=GOLD, writes=1, incomplete=True)
+        fault.assert_called_once()
+        self.assertEqual(before, [self.receipt])
+        self.assertEqual(self.receipt["job_run"], "7")
+        self.assertIn("must be completed by hand", text)
+        self.assertIn(next(self.folder.glob("*.json")).name, text)
+        self.assertNotIn("Refused", text)
+
+    def test_gone_admission_number(self):
+        self.w.store.acquire(self.w.store.guard(), self.w.execution().execution_id, "7")
+        self.client.run = NotFound()
+        text = self.call(INSPECT)
+        self.assertIn("Admission job run 7", text)
+        self.assertIn("--job-run 7", text.split("Next step:")[1])
+
+    def test_older_job(self):
+        self.hold()
+        self.client.run.job_id = 6
+        text = self.call(INSPECT, 1)
+        self.assertIn("different job ID", text)
+        self.assertTrue(text.strip().endswith(ops.PAUSE))
+
+    def test_unknown_cron(self):
+        self.hold()
+        self.schedule.pause_status = "UNPAUSED"
+        self.schedule.quartz_cron_expression = "?"
+        self.inspect("release gold")
+        self.fresh()
+        self.assertEqual(self.w.night(job="7"), {})
+        self.schedule.pause_status = "UNPAUSED"
+        self.schedule.quartz_cron_expression = "?"
+        self.inspect(ops.PAUSE)
+        self.w.now += timedelta(hours=31)
+        self.inspect("Nothing blocks")
+
+    def test_repair_before_gold(self):
+        self.w.ready = False
+        self.w.night(job="7")
+        earlier = repair()
+        earlier.start_time = START + 1000
+        self.client.run.repair_history = [earlier]
+        self.assertIn('"latest_repair_id":42', self.inspect("Repair once"))
+        self.client.run.repair_history.append(repair(43))
+        self.inspect("persists")
+
+    def test_missed_yesterday(self):
+        self.assertEqual(self.w.night(job="7", label="manual"), {})
+        self.schedule.pause_status = "UNPAUSED"
+        self.w.now += timedelta(hours=12)
+        self.inspect("Nothing to do")
+        self.spark.run("UPDATE metadata_pipeline_executions SET logical_date='2026-12-30'")
+        self.assertIn('"label":"recovery-', self.inspect("run-now"))
+        self.w.now += timedelta(hours=3)
+        self.assertIn('"label":"scheduled"', self.inspect("run-now"))
+
+    def test_midnight_grace_period(self):
+        self.assertEqual(self.w.night(job="7", label="manual"), {})
+        self.schedule.pause_status = "UNPAUSED"
+        self.schedule.quartz_cron_expression = "0 55 23 * * ?"
+        self.w.now = NOW + timedelta(hours=21)
+        self.assertIn('"label":"recovery-', self.inspect("run-now"))
+        self.spark.run("UPDATE metadata_pipeline_executions SET logical_date='2026-12-30'")
+        self.inspect("Nothing to do")
+
+    def test_other_unfinished_proof(self):
+        self.w.task("open_execution", job="8")
+        self.w.store.release(self.w.store.guard())
+        self.w.store.acquire(self.w.store.guard(), self.w.execution(label="other").execution_id, "7")
+        self.client.run = {7: NotFound(), 8: NotFound()}
+        self.w.store._state(self.w.store.guard(), "job_run:7", {})
+        self.inspect(ops.PAUSE)
+        self.w.store._state(self.w.store.guard(), "job_run:8", {})
+        self.inspect("run-now")
+
+    def test_revoke_same_gold_id(self):
+        self.hold("publisher")
+        self.spark.run("UPDATE metadata_publisher_guard SET holder=replace(holder, 'publish:', 'revoke:')")
+        self.refuse(ops.PAUSE, ["release", "publisher", *RELEASE[2:]], PUBLISHER)
+        self.inspect(ops.PAUSE)
+
+    def test_receipts_below_checkout(self):
+        self.hold()
+        nested = self.checkout() / "reports" / "receipts"
+        nested.mkdir(parents=True)
+        self.refuse("receipts inside", folder=nested)
+        self.client.pages = [[]]
+        self.refuse("receipts inside", TERM, RECORD, nested)
+
+    def test_night_changed_before_write(self):
+        self.hold()
+
+        def change(*args):
+            self.spark.run("UPDATE metadata_pipeline_executions SET revision=revision+1")
+            return self.folder
+
+        with patch.object(ops, "receipt_folder", change):
+            self.refuse("guard owner changed")
+
+    def test_newest_changed_before_write(self):
+        self.hold()
+
+        def change(*args):
+            # A different writer admits the later night.
+            with patch.object(self.spark, "sent", []):
+                self.w.store.create(replace(self.w.row(), execution_id=self.w.execution(label="later").execution_id,
+                                            label="later", admission_sequence=3, gold_run_id=None))
+            return self.folder
+
+        with patch.object(ops, "receipt_folder", change):
+            self.refuse("night changed")
+
+    def test_statement_changed_before_write(self):
+        self.hold()
+        self.client.run = NotFound()
+        self.call(TERM, approval=RECORD, writes=1)
+
+        def change(*args):
+            self.spark.run("UPDATE metadata_orchestration_guard SET reviews_json='{}'")
+            return self.folder
+
+        with patch.object(ops, "receipt_folder", change):
+            self.refuse("termination statement changed")
+
+    def test_ctrl_c_during_write(self):
+        for mode in ("gold", "termination", "review"):
+            self.fresh()
+            if mode == "review":
+                args, approval = self.review()
+            else:
+                self.hold()
+                args, approval = (TERM, RECORD) if mode == "termination" else (RELEASE, GOLD)
+                if mode == "termination":
+                    self.client.pages = [[]]
+            self.spark.failure = "interrupt"
+            text = self.call(args, 2, approval, writes=1)
+            self.assertTrue(self.spark.used)
+            self.assertIn("outcome unknown: run inspect, do not repeat", text)
+            self.assertNotIn("Refused", text)
+
+    def test_unknown_repair_type(self):
+        item = repair()
+        item.type = "UNKNOWN"
+        self.client.run.repair_history = [item]
+        self.refuse("ambiguous repair history")
+        self.refuse("ambiguous repair history", TERM, RECORD)
+        self.connect.assert_not_called()
+
+    def test_missing_repair_id(self):
+        item = repair()
+        del item.id
+        self.client.run.repair_history = [item]
+        self.refuse("missing repair id")
+        self.refuse("missing repair id", TERM, RECORD)
+        self.connect.assert_not_called()
+
+    def test_dead_before_expiry(self):
+        self.assertEqual(self.w.night(job="7"), {})
+        self.w.store.save(self.w.row(), status="FAILED", error_code="publication_not_live")
+        record, = ops.delta.DeltaPublicationRegistry(self.spark).list()
+        self.assertFalse(ops.is_dead(record, ops.now()))
+        for status in ("FAILED", "EXPIRED", "REVOKED", "SUPERSEDED"):
+            with self.subTest(status=status), patch.object(ops.delta.DeltaPublicationRegistry, "list",
+                                                          return_value=[replace(record, status=status)]):
+                self.inspect("Do not repair")
+
+    def test_paused_next_day(self):
+        self.assertEqual(self.w.night(job="7"), {})
+        self.w.now += timedelta(days=1)
+        self.inspect("Nothing to do")
+
+    def test_older_guard_behind_settled(self):
+        self.hold()
+        self.w.store.create(replace(self.w.row(), execution_id=self.w.execution(label="later").execution_id,
+                                    label="later", admission_sequence=3, status="FAILED", gold_run_id=None))
+        self.inspect(ops.PAUSE)
+        self.refuse("later night")
+
+    def test_yesterday_without_row(self):
+        self.w.store.acquire(self.w.store.guard(), self.w.execution().execution_id, "7")
+        self.defaults()
+        self.w.now += timedelta(days=1)
+        self.assertIn('"logical_date":"2026-12-31"', self.inspect("repair-run"))
+
+    def test_failed_run_gone(self):
+        self.w.script["silver"] = ["BLOCKED"]
+        self.w.night(job="7")
+        self.client.run = NotFound()
+        self.assertIn(self.w.row().error_code, self.inspect("run-now"))
+
+    def test_two_unfinished_gold_runs(self):
+        self.hold()
+        self.call(RELEASE, approval=GOLD, writes=1)
+        self.inspect("repair-run")
+        self.spark.run("INSERT INTO metadata_pipeline_runs SELECT :id, pipeline_name, source_id, country_code, "
+                       "role_id, status, error_code, dictionary_version, started_at FROM metadata_pipeline_runs "
+                       "WHERE role_id='gold'", id=str(uuid4()))
+        self.inspect(ops.PAUSE)
+
+    def test_receipt_temporarily_locked(self):
+        self.hold()
+        replace_file = Path.replace
+        attempts = []
+
+        def locked_once(path, target):
+            attempts.append(target)
+            if len(attempts) == 1:
+                raise PermissionError()
+            return replace_file(path, target)
+
+        with patch.object(Path, "replace", locked_once):
+            text = self.call(RELEASE, approval=GOLD, writes=1)
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertEqual(len(set(attempts)), 1)
+        self.assertNotIn("by hand", text)
