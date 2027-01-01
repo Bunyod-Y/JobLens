@@ -1,6 +1,6 @@
-# Nightly orchestration (Phase 8)
+# Nightly orchestration (Phases 8 and 9)
 
-**Status: Phase 9 integration, local only.** The version without durable publication ran on Databricks in Phase 8, see [phase_8_closure.md](phase_8_closure.md). Durable publication, health recording and the corrected takeover check have not run there, and setup scripts 19 and 20 are not applied. The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
+**Status: validated on Databricks in the `test` environment** with commit `e3456e7`, including durable publication, health recording and the corrected takeover check, see [phase_9_closure.md](phase_9_closure.md). The job is deployed there and its schedule is paused. The version without durable publication is described in [phase_8_closure.md](phase_8_closure.md). The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
 
 One Lakeflow job builds one night: Bronze, Silver, Gold, then a durable publication into private test tables. The accepted services are called unchanged. This package adds what they do not have: one identity for a night, admission of one execution at a time, recovery of earlier nights, and durable page-plan evidence for Gold.
 
@@ -14,10 +14,10 @@ One Lakeflow job builds one night: Bronze, Silver, Gold, then a durable publicat
 | `data_platform/orchestration/stages.py` | The six tasks |
 | `data_platform/orchestration/synthetic.py` | Deterministic mock postings of a night |
 | `data_platform/orchestration/run_task.py` | Entry point of every task |
-| `data_platform/setup/17_orchestration_test.sql` | Two tables with CHECK constraints. Proposed, not applied |
-| `data_platform/setup/18_orchestration_test_seed.sql` | Synthetic source, budget and eight test permissions. Proposed, not applied |
+| `data_platform/setup/17_orchestration_test.sql` | Two tables with CHECK constraints. Applied |
+| `data_platform/setup/18_orchestration_test_seed.sql` | Synthetic source, budget and eight test permissions. Applied |
 | `databricks.yml`, `resources/nightly_snapshot.job.yml` | Bundle with one paused `test` target |
-| `tests/orchestration_runtime/`, `docs/phase_8_runtime_manifest.md` | Probes for real Delta tables. Prepared, not executed |
+| `tests/orchestration_runtime/`, `docs/phase_8_runtime_manifest.md` | Probes for real Delta tables. Executed in Phase 8 |
 
 ## 2. Tasks
 
@@ -83,7 +83,7 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 1. The Jobs API reports the run, every task and every repair as terminated.
 2. The Query History API shows a final state for every statement of the run, and statements for every task that started. A cancelled task can leave a statement running on the server.
 
-The history lags by seconds, so an incomplete answer about an ended run is asked for again: three questions in total, ten seconds apart. A later answer never replaces an earlier one by less: a statement that was seen running stays outstanding until it is shown as final, also when the next question fails or the run is no longer found. The task that asks belongs to a run of the same job, and its own last statement is often still shown as running. In Phase 8 this most likely refused both takeover attempts. Its statements are now recognised by the task run IDs of the asking job run. A running statement with any other or no origin still prevents the takeover.
+The history lags by seconds, so an incomplete answer about an ended run is asked for again: three questions in total, ten seconds apart. A later answer never replaces an earlier one by less: a statement that was seen running stays outstanding until it is shown as final, also when the next question fails or the run is no longer found. The task that asks belongs to a run of the same job, and its own last statement is often still shown as running. In Phase 8 this most likely refused both takeover attempts. Its statements are now recognised by the task run IDs of the asking job run, and in Phase 9 the takeover of a night cancelled during Silver succeeded. A running statement with any other or no origin still prevents the takeover.
 
 A job run in which a task failed has two descriptions. The newer one says `TERMINATED`, the older one `INTERNAL_ERROR`. Phase 8 recorded this for all three runs with a failed task. It counts as ended only in exactly this combination: newer state `TERMINATED`, result `FAILED`, reason `RUN_EXECUTION_ERROR` of type `CLIENT_ERROR`. Without this rule no night that failed or crashed on its own could ever be taken over. Every other `INTERNAL_ERROR` still proves nothing, and tasks, repairs and statements are judged separately in all cases.
 
@@ -135,7 +135,7 @@ To make the second exception rare, an unanswered question about a right is asked
 
 `COMPLETE` also requires that a reader gets the snapshot when the night closes: published, not expired, not being withdrawn, and the stored pointer is exactly the one of this Gold run.
 
-**The schedule stays paused** until this has passed the runtime campaign of [phase_9_runtime_manifest.md](phase_9_runtime_manifest.md) and the Driver has approved stage 8D. Earlier Gold snapshots are never changed by a later build.
+**The schedule stays paused** until the Driver has approved stage 8D. This version has passed the runtime campaign of [phase_9_runtime_manifest.md](phase_9_runtime_manifest.md). Earlier Gold snapshots are never changed by a later build.
 
 ## 6. Operator runbook
 
@@ -208,11 +208,11 @@ The repository is public. The workspace comes from the CLI profile. Alert addres
 {"alert_emails": ["<address>"]}
 ```
 
-Deploying is part of stage 8B and needs Driver approval, as does applying scripts 17 and 18. Deploy only from a clean checkout of the approved commit, because the recorded `code_commit` does not show local changes, and never while a run is active.
+Every deployment needs Driver approval, as does applying setup scripts. Deploy only from a clean checkout of the approved commit, because the recorded `code_commit` does not show local changes, and never while a run is active.
 
 ## 8. Runtime evidence
 
-Stage 8B proved the version without durable publication, see [phase_8_closure.md](phase_8_closure.md). What this version adds is covered by [phase_9_runtime_manifest.md](phase_9_runtime_manifest.md). The list of stage 8B was:
+Stage 8B proved the version without durable publication, see [phase_8_closure.md](phase_8_closure.md). Phase 9 proved what this version adds, see [phase_9_closure.md](phase_9_closure.md), which also lists what is still open. The list of stage 8B was:
 
 * A complete night, a replay, and a second night with new, changed and unchanged postings on real Delta tables.
 * Crash recovery in Bronze and Silver without duplicates, and the Gold runbook.

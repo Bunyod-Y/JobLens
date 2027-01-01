@@ -2,6 +2,8 @@
 
 Status: implemented 2026-12-30, local/test storage only. Public storage and CDN deployment are not implemented. No Delta table was created or changed. Package: `data_platform/publishing/`. Tests: `tests/publishing/`.
 
+**This text describes Phase 7A.** The Spark adapters and the Delta stores have since run on Databricks in the `test` environment, see [durable_publication.md](durable_publication.md) and [phase_9_closure.md](phase_9_closure.md). Statements below that they have not, and the matching open points in section 12, are older.
+
 ## 1. Purpose and scope
 
 The publisher turns one READY Gold snapshot into the four files of public snapshot contract v1 and activates them by moving one pointer. It is the only code path from Gold to anything a browser can read.

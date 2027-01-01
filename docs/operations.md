@@ -1,8 +1,8 @@
 # Nightly monitoring and response
 
-Test environment only. The [Phase 8 closure](phase_8_closure.md) keeps the
-schedule paused. The closing task of the nightly job records the health of each
-night. That needs setup script 20, which is not applied yet. Nothing here
+Test environment only. The schedule is paused, see the
+[Phase 9 closure](phase_9_closure.md). The closing task of the nightly job
+records the health of each night. Setup script 20 is applied. Nothing here
 configures alerts or authorizes a repair.
 
 ## Operator check without compute
@@ -35,6 +35,10 @@ Files. It cannot start a warehouse, submit work, repair a run or edit a guard.
   evidence means UNKNOWN. Verify the workspace, profile, permissions and task
   outcome. An empty successful run listing with an active schedule is a missed
   start. Snapshot time remaining is recomputed against the local UTC clock.
+* **The snapshot line describes the last recorded night, not the present.** After
+  a revocation or rollback the check can still report OK and a snapshot that
+  expires later. Seen on 2027-01-01. Query the registry to learn what is live
+  now, see [reading the state](durable_publication.md#reading-the-state).
 
 ## Nightly checks
 

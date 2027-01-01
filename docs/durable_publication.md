@@ -1,6 +1,6 @@
 # Durable test publication (Phase 9, package A)
 
-**Status: partly checked on Databricks.** On 2026-12-31 campaign `c5228f222b6448bf8d293c1fbf90295b` applied setup script 19 and passed the compatibility checks of commit `6f0fbe0`. It stopped at the first race, see *Conflict classification*. No publication has run there. Test-only: synthetic source, private `joblens.test` tables, no public output. The nightly job definition in this repository publishes through these adapters, see section 5 of [orchestration.md](orchestration.md).
+**Status: validated on Databricks in the `test` environment** with commit `e3456e7`, see [phase_9_closure.md](phase_9_closure.md). Setup script 19 is applied. Test-only: synthetic source, private `joblens.test` tables, no public output. The nightly job definition in this repository publishes through these adapters, see section 5 of [orchestration.md](orchestration.md).
 
 `data_platform/publishing/delta_adapters.py` implements the three stores of the snapshot publisher on Delta tables. The protocol in [snapshot_publisher.md](snapshot_publisher.md) is unchanged. Two rules about its guard were added in package D and its corrections:
 
@@ -57,7 +57,8 @@ The names are the complete list of the Databricks documentation for [append](htt
 
 | Name | Where it was seen |
 | --- | --- |
-| `DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES` | **Databricks.** Phase 8: 8 of the 15 lost races, returned by `getCondition()` in notebooks. Campaign `c5228f22…`: in the query history, not in `getCondition()` of the local client |
+| `DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES` | **Databricks.** Phase 8: 8 of the 15 lost races, returned by `getCondition()` in notebooks. Phase 9 campaigns: the local client does not offer it in `getCondition()`, but quotes it in the message and the query history shows it |
+| `DELTA_CONCURRENT_DELETE_READ.ROW_LEVEL_CHANGES` | **Databricks.** Phase 9: one race of a delete against a replace in each complete race campaign, quoted in the message |
 | `DELTA_CONCURRENT_APPEND.WITHOUT_HINT` | Open-source Delta 4.1, local: inserts and updates |
 | `DELTA_CONCURRENT_DELETE_READ.WITHOUT_HINT` | Open-source Delta 4.1, local: delete against replace |
 | `DELTA_CONCURRENT_APPEND`, `DELTA_CONCURRENT_DELETE_READ`, `DELTA_CONCURRENT_DELETE_DELETE`, `DELTA_CONCURRENT_WRITE` | Not seen. In the error catalogue of open-source Delta |
@@ -73,8 +74,8 @@ The other 7 losers of Phase 8 got no exception: their statement ran and found it
 | Environment | What the adapter receives | Result for the loser |
 | --- | --- | --- |
 | Databricks notebooks, Phase 8 | An exception with a name in `getCondition()` | Recognised by the Phase 8 probes with the same method |
-| Local Databricks Connect 17.3.18 | One of the four classes, without a name | Recognised by the class. Checked offline with the real client library. A real race with this version of the adapter has not run |
-| Nightly job on Databricks | Not known which of the two | Both are recognised |
+| Local Databricks Connect 17.3.18 | One of the four classes, without a name | Recognised by the class. 18 of 18 real races had one winner and the matching refusal |
+| Nightly job on Databricks | Still not known which of the two: the races ran from a local client | Both are recognised |
 | Local classic PySpark, unmodified | `Py4JJavaError` without `getCondition()` | **Unknown outcome**, `StorageError`; for the guard `PublisherBusy`, because the winner is visible. Still one winner in every race |
 | Local classic PySpark, with the test wrapper | The wrapper reads the name from the Java exception and offers it through `getCondition()` | The matching refusal |
 
@@ -104,21 +105,21 @@ Monitoring may read, never write:
 | Is a publisher active or was one interrupted | `owner IS NOT NULL` in `metadata_publisher_guard` |
 | Is a takedown or purge unfinished | `withdrawal` in `record_json`. This storage has no edge caches, so a purge always stays pending |
 
-## Required runtime validation
+## Runtime validation
 
-Points 1, 2 and 6 passed on 2026-12-31 through a local Databricks Connect session; point 6 is still open for the job log. Everything else is not proven. Each point needs the approved runtime campaign on Databricks:
+All eight points were checked by campaign `f14dc7bf6eda4362a33da93be524b424`, see [phase_9_closure.md](phase_9_closure.md). What is still open is marked. Points 1 to 6, and the rollback and revocation of point 7, ran through a local Databricks Connect session:
 
 1. Setup script 19 applies: three `Serializable` tables, five constraints, one guard row.
-   The object-key constraint must accept `data/current.json` and `data/v/<id>/jobs.json` and reject both with a line break at the end: `\n`, `\r`, `\r\n`, U+0085, U+2028, U+2029. Under Java's rules, which Spark follows for `RLIKE`, `$` alone accepts all six. The added `LIKE '%.json'` closes that. Local Spark and local Delta confirm it. The Databricks engine, including Photon, is not checked. The rule assumes the default collation of `object_key`, `UTF8_BINARY`.
+   The object-key constraint must accept `data/current.json` and `data/v/<id>/jobs.json` and reject both with a line break at the end: `\n`, `\r`, `\r\n`, U+0085, U+2028, U+2029. Under Java's rules, which Spark follows for `RLIKE`, `$` alone accepts all six. The added `LIKE '%.json'` closes that. Local Spark, local Delta and serverless compute on Databricks confirm it. The rule assumes the default collation of `object_key`, `UTF8_BINARY`.
 2. Every statement of the three adapters works through Spark Connect, including named parameters, `BINARY` content and a file of 2,000,000 bytes.
 3. Two independent sessions race for a new object, the pointer, a delete against a replace, a registry record, a registry revision and the guard. One winner each.
-4. **The conflict names Databricks returns** for each of these races, and that `getCondition()` offers them. An unlisted name must be reported, not added on the spot.
-5. How a lost connection appears, and whether its statement can still land.
-6. PySpark writes no statement parameters to the job log.
+4. **The conflict names Databricks returns** for each of these races, and that `getCondition()` offers them. An unlisted name must be reported, not added on the spot. None appeared. **The local client offers no name**, see *Conflict classification*.
+5. How a lost connection appears, and whether its statement can still land. **Open:** no connection was lost in the test. A statement cancelled on request reported `OPERATION_CANCELED` and did not land.
+6. PySpark writes no statement parameters to the log. **Open in part:** checked in the local client. In the task output of a night only two known private texts were searched for.
 7. A complete publication, a replacement, a rollback and a revocation from a real Gold run.
 8. A failed night leaves the previous snapshot live.
 
-Until then this version of the job is not deployed, and the schedule stays paused.
+The schedule stays paused until stage 8D is approved.
 
 ## Limits
 

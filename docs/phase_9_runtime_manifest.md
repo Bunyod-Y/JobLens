@@ -1,6 +1,6 @@
 # Phase 9 runtime manifest: durable publication campaign
 
-**Started twice, not completed.** Campaign `c5228f222b6448bf8d293c1fbf90295b` passed steps 1 to 4 on 2026-12-31 and failed at step 5, because the client dropped the name of a write conflict. It cannot be continued. Its tables and an unjudged race remain in `joblens.test`. Campaign `996c5c24d00b4d55ac0049dded50bc7e` passed steps 1 to 8. It ended at step 9 because its local sign-in was not renewed; the takeover night itself was `COMPLETE`. For Driver-approved Databricks sessions. This manifest replaces the ad-hoc notebooks of Phase 8: `tests/runtime_campaign/run.py` runs all steps from Git and writes one immutable JSON receipt per step.
+**Completed on 2027-01-01.** Campaign `f14dc7bf6eda4362a33da93be524b424` passed all 16 steps with commit `e3456e7`. Results, the two earlier campaigns and the answers to the open questions are in [phase_9_closure.md](phase_9_closure.md). The text below is the plan; measured values are marked. For Driver-approved Databricks sessions. This manifest replaces the ad-hoc notebooks of Phase 8: `tests/runtime_campaign/run.py` runs all steps from Git and writes one immutable JSON receipt per step.
 
 The order was changed in Phase 9 package D to save compute. All 14 original steps are kept. Two were added: `probes_unknown_outcome` and `integration_scripts`.
 
@@ -59,11 +59,11 @@ If a job run takes longer than 50 minutes, the command also pauses. Look at the 
 
 Compute runs out for the rest of the day when the quota is used up, so the campaign has three parts. Each ends in a safe state.
 
-| Part | Steps | Expected | Why the break is safe |
-| --- | --- | --- | --- |
-| 1 · Probes | 1–6, `--stop-after probes_unknown_outcome` | 25–35 min | Only campaign tables were written |
-| 2 · Nights | 7–12, `--stop-after revocation` | 75–95 min | **Not divisible across days:** the rollback needs S1, which expires 30 hours after step 7 |
-| 3 · Scripts and comparison | 13–16 | 130 to 175 min, estimated | The scripts use their own synthetic sources |
+| Part | Steps | Expected | Measured | Why the break is safe |
+| --- | --- | --- | --- | --- |
+| 1 · Probes | 1–6, `--stop-after probes_unknown_outcome` | 25–35 min | 18 min | Only campaign tables were written |
+| 2 · Nights | 7–12, `--stop-after revocation` | 75–95 min | 64 min, sum of the steps | **Not divisible across days:** the rollback needs S1, which expires 30 hours after step 7 |
+| 3 · Scripts and comparison | 13–16 | 130 to 175 min, estimated | 187 min | The scripts use their own synthetic sources |
 
 ## Ordered steps
 
@@ -85,7 +85,7 @@ Compute runs out for the rest of the day when the quota is used up, so the campa
 | 12 | `revocation` | 5 min | Revoke S1 | No pointer, no files of S1, purge still pending | Anything left | No live snapshot |
 | 13 | `integration_scripts` | 300 min | The five Bronze and Silver scripts deferred by package C. Before the first Silver script one Silver run processes what the Bronze scripts left behind | 35/35, 2/2, 24/24, 9/9 and 7/7 | Any failed or missing case, or code from another checkout | Synthetic `mocksource` rows |
 | 14 | `test_alert` | 2 min | Confirm that the alert of step 8 arrived (`--alert-confirmed`) | Alert configured and confirmed | No address. Without the confirmation: a pause, not a failure | Nothing |
-| 15 | `status_checker` | 2 min | `tools/ops_status.py` without compute | A status with the paused schedule. `CRITICAL` is expected: there is no live snapshot and the last run may have failed | Health file missing | Nothing |
+| 15 | `status_checker` | 2 min | `tools/ops_status.py` without compute | A status with the paused schedule. The level is that of the last recorded night. After the revocation it can still be OK, as it was on 2027-01-01 | Health file missing | Nothing |
 | 16 | `compare_phase_8` | 3 min | Compare production, time and statements | 21 targets unchanged; difference to 18 minutes and 863 statements recorded | Any changed production target | Nothing |
 
 ## Compute budget
@@ -97,7 +97,7 @@ Compute runs out for the rest of the day when the quota is used up, so the campa
 | Cancelled night, takeover night | 2 | Cancelled in Silver after 6–8 min; the takeover also finishes Silver | 30–35 min |
 | Repair, only after a refusal | 0–1 | 12–15 min | 0–15 min |
 | Rollback, revocation, checks | none | | 5–8 min |
-| Integration scripts | none | Never measured. 58 ingestions and 29 Silver runs, with times of Phase 8 and the pauses of the local client | 120–165 min |
+| Integration scripts | none | Measured: 186 min. The estimate came from 58 ingestions and 29 Silver runs, with times of Phase 8 and the pauses of the local client | 120–165 min |
 | **Total** | **4 job runs** | | **about 4 to 5 hours over three sessions** |
 
 The previous plan needed six job runs for the same evidence: two complete nights, a failed night, a cancelled and a takeover run, and an alert run. Now the takeover night is also the second complete night, and the failed night also triggers the test alert. The Free Edition quota itself is not published, so whether one part fits into a day is unknown.
