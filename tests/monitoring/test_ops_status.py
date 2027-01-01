@@ -218,6 +218,13 @@ class Checker(unittest.TestCase):
         self.files.snapshot["observed"] = dict(live=False)
         self.check("CRITICAL")
 
+    def test_an_expired_snapshot_shows_no_negative_hours(self):
+        for remaining, text in ((0, "snapshot expired 0.0h ago"), (-0.01, "snapshot expired 0.0h ago"),
+                                (-1.5, "snapshot expired 1.5h ago"), (7, "snapshot expires in 7.0h")):
+            with self.subTest(remaining=remaining):
+                self.files.snapshot["observed"]["expires_at"] = iso(NOW + timedelta(hours=remaining))
+                self.assertIn(text, self.check("CRITICAL" if remaining <= 0 else "OK"))
+
     def test_health_freshness_and_integrity(self):
         self.files.report["evaluated_at"] = iso(NOW - timedelta(hours=26))
         self.check("OK")

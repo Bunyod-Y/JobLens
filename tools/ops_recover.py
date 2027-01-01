@@ -123,7 +123,7 @@ def attempts(run):
         start = getattr(task, "start_time", None)
         end = getattr(task, "end_time", None)
         yield (getattr(task, "task_key", None), start if type(start) is int else None,
-               end if type(end) is int else None)
+               end if type(end) is int else None, tm._started(task))
 
 
 def history(run):
@@ -157,9 +157,10 @@ def guard_covered(guard, answer, statement, run, kind):
         return type(cutoff) is int and guard.acquired <= cutoff
     # A later repair can extend the run past an unrelated acquisition.
     task_key = {"gold": "build_gold", "publisher": "rehearse_publication"}[kind]
-    return any(key == task_key and start and end and 0 < start <= end
+    # Skipped tasks are listed too, with start 0 or with equal times. They never took a guard.
+    return any(key == task_key and started and start and end and 0 < start <= end
                and start * 1000 <= guard.acquired <= end * 1000
-               for key, start, end in attempts(run))
+               for key, start, end, started in attempts(run))
 
 
 def observed_run(client, job, number):

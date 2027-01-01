@@ -151,7 +151,7 @@ def health_checks(files, now, add):
         add("CRITICAL", "no live snapshot")
     elif snapshot["observed"]["live"] is True:
         remaining = (utc(snapshot["observed"]["expires_at"]) - now).total_seconds() / 3600
-        message = (f"snapshot expired {-remaining:.1f}h ago" if remaining <= 0
+        message = (f"snapshot expired {abs(remaining):.1f}h ago" if remaining <= 0
                    else f"snapshot expires in {remaining:.1f}h")
         add(expiry_status(remaining), message)
     else:

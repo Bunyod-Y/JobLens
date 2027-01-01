@@ -1132,3 +1132,58 @@ class Recovery(unittest.TestCase):
                 self.refuse("guard taken after the run ended. " + ops.PAUSE, args,
                             f"RELEASE {kind.upper()} GENERATION 2 JOB RUN 7")
                 self.assertEqual(ops.read_guard(self.spark, kind), guard)
+
+    def test_only_attempts_that_started_cover_a_guard(self):
+        """Shapes as the Jobs API returns them. The guard is taken at the one instant that a task
+        skipped after a failure spans, so its times alone would cover it."""
+        skipped = [dict(legacy="SKIPPED", result="UPSTREAM_FAILED", code="SKIPPED"),
+                   dict(legacy="SKIPPED", result="UPSTREAM_CANCELED", code="SKIPPED"),
+                   dict(legacy="SKIPPED", result="EXCLUDED", code="SKIPPED")]
+        ran = [dict(legacy="TERMINATED", result="SUCCESS", code="SUCCESS"),
+               dict(legacy="TERMINATED", result="FAILED", code="RUN_EXECUTION_ERROR", kind="CLIENT_ERROR"),
+               dict(legacy="TERMINATED", result="CANCELED", code="USER_CANCELED")]
+        for kind, (shape, covers) in product(("gold", "publisher"), [(s, False) for s in skipped] + [(s, True) for s in ran]):
+            with self.subTest(kind=kind, result=shape["result"]):
+                self.fresh()
+                self.hold(kind)
+                self.w.now += timedelta(hours=4)
+                instant = END + 3600000
+                table = "gold_writer_guard" if kind == "gold" else "publisher_guard"
+                self.spark.run(f"UPDATE metadata_{table} SET generation=2, acquired_at=:a", a=instant * 1000)
+                guard, run, later = ops.read_guard(self.spark, kind), self.client.run, repair()
+                later.start_time, later.end_time = instant, instant + 60000
+                run.repair_history, run.end_time = [later], later.end_time
+                task = part(73, end=instant, **shape)
+                task.task_key = "build_gold" if kind == "gold" else "rehearse_publication"
+                task.start_time = instant  # start and end are equal and not zero
+                run.tasks.append(task)
+                self.client.pages[0] = [*self.client.pages[0], statement(run="7", task="73")]
+                args = ["release", kind, "--job-run", "7", "--generation", "2", "--start-compute"]
+                approval = f"RELEASE {kind.upper()} GENERATION 2 JOB RUN 7"
+                if covers:
+                    self.inspect("release " + kind)
+                    self.call(args, approval=approval, writes=1)
+                    self.assertIsNone(ops.read_guard(self.spark, kind).holder)
+                else:
+                    self.assertEqual(self.inspect(ops.PAUSE).strip(), ops.PAUSE)
+                    self.refuse("guard taken after the run ended. " + ops.PAUSE, args, approval)
+                    self.assertEqual(ops.read_guard(self.spark, kind), guard)
+
+    def test_start_zero_never_covers_even_without_a_reason(self):
+        for kind, key in (("gold", "build_gold"), ("publisher", "rehearse_publication")):
+            with self.subTest(kind=kind):
+                self.fresh()
+                self.hold(kind)
+                task, = [t for t in self.client.run.tasks if t.task_key == key]
+                task.start_time = 0  # nothing says that it was skipped
+                self.assertTrue(tm._started(task))
+                self.assertEqual(self.inspect(ops.PAUSE).strip(), ops.PAUSE)
+                self.refuse("guard taken after the run ended", ["release", kind, *RELEASE[2:]],
+                            GOLD if kind == "gold" else PUBLISHER)
+
+    def test_a_changed_reason_of_an_attempt_is_a_changed_run(self):
+        self.hold()
+        changed = job_run()
+        changed.tasks[1].state = NS(life_cycle_state="SKIPPED", result_state="UPSTREAM_FAILED")
+        with patch.object(self.jobs, "get_run", side_effect=[self.client.run, self.client.run, changed]):
+            self.refuse("run or repair changed")
