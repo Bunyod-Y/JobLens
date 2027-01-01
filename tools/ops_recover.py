@@ -118,10 +118,19 @@ def lookup(jobs, job, number):
     return run
 
 
+def attempts(run):
+    for task in run.tasks or ():
+        start = getattr(task, "start_time", None)
+        end = getattr(task, "end_time", None)
+        yield (getattr(task, "task_key", None), start if type(start) is int else None,
+               end if type(end) is int else None)
+
+
 def history(run):
     if run is None:
         return None
-    return (tm._job(run, str(run.run_id)), tuple((item.id, item.end_time) for item in repairs(run)))
+    return (tm._job(run, str(run.run_id)), tuple((item.id, item.end_time) for item in repairs(run)),
+            tuple(attempts(run)))
 
 
 def evidence(client, number):
@@ -142,9 +151,15 @@ def proven(answer, statement):
         answer.job == tm.NOT_FOUND or statement["at_us"] > answer.ended_at_us))
 
 
-def guard_covered(guard, answer, statement):
-    cutoff = statement["at_us"] if answer.job == tm.NOT_FOUND else answer.ended_at_us
-    return type(cutoff) is int and guard.acquired <= cutoff
+def guard_covered(guard, answer, statement, run, kind):
+    if answer.job == tm.NOT_FOUND:
+        cutoff = statement and statement.get("at_us")
+        return type(cutoff) is int and guard.acquired <= cutoff
+    # A later repair can extend the run past an unrelated acquisition.
+    task_key = {"gold": "build_gold", "publisher": "rehearse_publication"}[kind]
+    return any(key == task_key and start is not None and end is not None
+               and start * 1000 <= guard.acquired <= end * 1000
+               for key, start, end in attempts(run))
 
 
 def observed_run(client, job, number):
@@ -194,6 +209,10 @@ class Guard:
     acquired: int
     token: str = field(repr=False)
     identity: tuple = None
+
+    def acquired_utc(self):
+        instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=self.acquired)
+        return instant.isoformat().replace("+00:00", "Z")
 
     def gold_id(self, kind):
         if kind == "gold":
@@ -346,9 +365,15 @@ def send(args, folder, receipt, write, success):
     path = folder / (uuid4().hex + ".json")
     receipt.update(utc=now().isoformat(), result="unknown")
     try:
-        with path.open("x", encoding="utf-8") as stream:
-            json.dump(receipt, stream, indent=2)
-            stream.flush()
+        stream = path.open("x", encoding="utf-8")
+        try:
+            with stream:
+                json.dump(receipt, stream, indent=2)
+                stream.flush()
+        except BaseException:
+            # Only an exclusive open that succeeded gives us a file to remove.
+            path.unlink(missing_ok=True)
+            raise
     except OSError:
         raise Refusal("cannot prepare receipt") from None
     with delta._unlogged():
@@ -390,7 +415,7 @@ def release(args, client, job, run, seen, answer, spark):
     require(row.config_sha256 == SCOPE.digest(), "scope changed. " + PAUSE)
     statement = store.termination_statement(args.job_run)
     require(proven(answer, statement), "end not proven")
-    require(guard_covered(guard, answer, statement), "guard taken after the run ended. " + PAUSE)
+    require(guard_covered(guard, answer, statement, run, kind), "guard taken after the run ended. " + PAUSE)
     gen = generation(store, row)
     validate(parameters(row, gen[0]), args.job_run, row.execution_id)
     record = (delta.DeltaPublicationRegistry(spark).get(snapshot_id(row.gold_run_id))
@@ -410,6 +435,7 @@ def release(args, client, job, run, seen, answer, spark):
     approval = f"RELEASE {kind.upper()} GENERATION {guard.generation} JOB RUN {args.job_run}"
     if not args.execute:
         report("Dry run.", approval)
+        report("Guard taken at", guard.acquired_utc(), "UTC")
         report("After confirmed release.", after_release(kind, args.profile, row, run, gen, is_dead(record, now())))
         return 0
     folder = receipt_folder(args, approval)
@@ -420,7 +446,8 @@ def release(args, client, job, run, seen, answer, spark):
         require(store.termination_statement(args.job_run) == statement, "termination statement changed")
     recheck(client, job, args.job_run, seen)
     receipt = dict(mode="release", guard=kind, generation=guard.generation, holder=guard.holder,
-                   night=row.execution_id, job_run=args.job_run, evidence=asdict(answer),
+                   guard_acquired_utc=guard.acquired_utc(), night=row.execution_id, job_run=args.job_run,
+                   evidence=asdict(answer),
                    proof="automatic" if answer.proven else "operator statement")
     code = send(args, folder, receipt, write, "released")
     if code:
@@ -692,12 +719,18 @@ def advise(view, index, row, profile, at, job, missed, run, answer, number):
     if index in (3, 4, 7, 8) or (index == 5 and row.status in OPEN):
         statement = view.admission.reviews.get("job_run:" + number)
         proof = proven(answer, statement)
-        if index in (3, 4) and (answer.ended_at_us is not None or proof):
-            if not guard_covered(view.guards["gold" if index == 3 else "publisher"], answer, statement):
+        if index in (3, 4):
+            kind = "gold" if index == 3 else "publisher"
+            guard = view.guards[kind]
+            if (run is not None or proof) and not guard_covered(guard, answer, statement, run, kind):
                 return PAUSE
         if not proof and (index in (3, 4, 5) or impossible):
             if eligible(answer):
-                return f"Use record termination with Driver approval for --job-run {number}, then run inspect again."
+                step = f"Use record termination with Driver approval for --job-run {number}, then run inspect again."
+                if index in (3, 4):
+                    step += (f" Guard taken at {guard.acquired_utc()} UTC. "
+                             "Record the statement only if the guard was taken by this job run.")
+                return step
             return PAUSE
         if index in (7, 8) and impossible:
             return start()
@@ -707,8 +740,6 @@ def advise(view, index, row, profile, at, job, missed, run, answer, number):
     params = parameters(row, gen[0])
     validate(params, number, row.execution_id)
     if index in (3, 4):
-        kind = "gold" if index == 3 else "publisher"
-        guard = view.guards[kind]
         dead = is_dead(view.records.get(snapshot_id(row.gold_run_id)), at)
         quoted = "'" + profile.replace("'", "''") + "'"
         return ("PowerShell 7 dry run. Execute only with approval.\n"

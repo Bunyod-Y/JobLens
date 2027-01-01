@@ -73,8 +73,8 @@ END = START + 10 * 60_000
 
 def job_run(**kwargs):
     run = make_run(start=START, end=END, **kwargs)
-    for task in run.tasks:
-        task.end_time = END
+    for task, key in zip(run.tasks, ("build_gold", "rehearse_publication"), strict=True):
+        task.task_key, task.start_time, task.end_time = key, START, END
     return run
 
 
@@ -950,3 +950,153 @@ class Recovery(unittest.TestCase):
         self.assertGreaterEqual(len(attempts), 2)
         self.assertEqual(len(set(attempts)), 1)
         self.assertNotIn("by hand", text)
+
+    def test_foreign_guard_then_repair(self):
+        for kind in ("gold", "publisher"):
+            with self.subTest(kind=kind):
+                self.fresh()
+                self.hold(kind)
+                guard = ops.read_guard(self.spark, kind)
+                self.call(["release", kind, *RELEASE[2:]], approval=GOLD if kind == "gold" else PUBLISHER,
+                          writes=1)
+                table, holder = (("gold_writer_guard", "run_id") if kind == "gold"
+                                 else ("publisher_guard", "holder"))
+                self.w.now += timedelta(hours=3)
+                self.spark.run(f"UPDATE metadata_{table} SET generation=2, owner=:o, {holder}=:h, acquired_at=:a",
+                               o=uuid4().hex, h=guard.holder, a=(END + 60000) * 1000)
+                args = ["release", kind, "--job-run", "7", "--generation", "2", "--start-compute"]
+                approval = f"RELEASE {kind.upper()} GENERATION 2 JOB RUN 7"
+                run = self.client.run
+                later = repair()
+                later.start_time, later.end_time = END + 120000, END + 240000
+                run.repair_history = [later]
+                run.end_time = later.end_time
+                task = part(73, end=later.end_time - 1000)
+                task.task_key = "build_gold" if kind == "gold" else "rehearse_publication"
+                task.start_time = later.start_time + 1000
+                run.tasks.append(task)
+                self.client.pages[0] = [*self.client.pages[0], statement(run="7", task="73")]
+                self.assertEqual(self.inspect(ops.PAUSE).strip(), ops.PAUSE)
+                self.refuse("guard taken after the run ended. " + ops.PAUSE, args, approval)
+                # An acquisition inside the repair but before its task is still foreign.
+                self.spark.run(f"UPDATE metadata_{table} SET acquired_at=:a", a=task.start_time * 1000 - 1)
+                self.refuse("guard taken after the run ended", args, approval)
+                self.spark.run(f"UPDATE metadata_{table} SET acquired_at=:a", a=task.start_time * 1000)
+                self.inspect("release " + kind)
+                self.call(args, approval=approval, writes=1)
+                self.assertIsNone(ops.read_guard(self.spark, kind).holder)
+
+    def test_missing_or_malformed_attempt(self):
+        self.hold()
+        task = self.client.run.tasks[0]
+        for field, value in (("task_key", "close_execution"), ("start_time", None),
+                             ("start_time", float(START)), ("end_time", float(END))):
+            with self.subTest(field=field, value=value), patch.object(task, field, value):
+                self.assertEqual(self.inspect(ops.PAUSE).strip(), ops.PAUSE)
+                self.refuse("guard taken after the run ended")
+
+    def test_attempt_changed_before_write(self):
+        self.hold()
+        for field, value in (("task_key", "another_task"), ("start_time", START + 1), ("end_time", END - 1)):
+            changed = job_run()
+            setattr(changed.tasks[1], field, value)
+            with self.subTest(field=field), patch.object(self.jobs, "get_run", side_effect=[
+                    self.client.run, self.client.run, changed]) as lookup:
+                self.refuse("run or repair changed")
+                self.assertEqual(lookup.call_count, 3)
+
+    def test_gone_guard_time(self):
+        for kind in ("gold", "publisher"):
+            self.fresh()
+            self.hold(kind)
+            self.client.run = NotFound()
+            table = "gold_writer_guard" if kind == "gold" else "publisher_guard"
+            self.spark.run(f"UPDATE metadata_{table} SET acquired_at=acquired_at+123")
+            expected = (self.w.now + timedelta(microseconds=123)).isoformat().replace("+00:00", "Z")
+            step = self.inspect("record termination")
+            self.assertIn(expected, step)
+            self.assertIn("record the statement only if the guard was taken by this job run.", step.lower())
+            self.call(TERM, approval=RECORD, writes=1)
+            args = ["release", kind, *RELEASE[2:]]
+            self.assertIn(expected, self.call(args))
+            self.call(args, approval=GOLD if kind == "gold" else PUBLISHER, writes=1)
+            self.assertEqual(self.receipt["guard_acquired_utc"], expected)
+
+    def test_full_disk_initial_receipt(self):
+        self.hold()
+        for fragment in ("", '{"utc":'):
+            def full_disk(data, stream, **kwargs):
+                stream.write(fragment)
+                raise OSError(28, "disk full")
+
+            with self.subTest(fragment=fragment), patch.object(ops.json, "dump", side_effect=full_disk) as fault:
+                self.refuse("cannot prepare receipt")
+                fault.assert_called_once()
+                self.assertEqual(list(self.folder.iterdir()), [])
+                self.assertIsNotNone(self.w.store.gold_owner())
+
+    def test_unverified_guard_after_end(self):
+        self.hold()
+        self.client.pages = [[]]
+        self.spark.run("UPDATE metadata_gold_writer_guard SET acquired_at=:a", a=END * 1000 + 1)
+        self.assertEqual(self.inspect(ops.PAUSE).strip(), ops.PAUSE)
+        self.refuse("end not proven")
+        self.call(TERM, approval=RECORD, writes=1)
+        self.assertGreater(self.w.store.termination_statement("7")["at_us"], END * 1000 + 1)
+        self.assertEqual(self.inspect(ops.PAUSE).strip(), ops.PAUSE)
+        self.refuse("guard taken after the run ended")
+
+    def test_reporting_failures_preserve_outcome(self):
+        report = ops.report
+        for code, fault in ((2, KeyboardInterrupt()), (0, BrokenPipeError())):
+            self.fresh()
+            self.hold()
+            if code:
+                self.spark.failure = "interrupt"
+            broken = []
+
+            def fail(*parts):
+                if self.spark.sent:
+                    broken.append(parts[0])
+                    raise fault
+                report(*parts)
+
+            with patch.object(ops, "report", fail):
+                text = self.call(RELEASE, code, GOLD, writes=1)
+            self.assertTrue(broken)
+            self.assertFalse(any("Refused" in line for line in broken))
+            self.assertNotIn("Refused", text)
+
+    def test_receipt_locked_or_interrupted(self):
+        for fault, count in ((PermissionError(), 4), (KeyboardInterrupt(), 1)):
+            self.fresh()
+            self.hold()
+            with patch.object(Path, "replace", side_effect=fault) as rename, patch.object(ops.time, "sleep"):
+                text = self.call(RELEASE, approval=GOLD, writes=1, incomplete=True)
+            self.assertEqual(rename.call_count, count)
+            receipt, = self.folder.iterdir()
+            self.assertEqual(receipt.suffix, ".json")
+            self.assertIn(receipt.name, text)
+            self.assertIn("must be completed by hand", text)
+            self.assertIsNone(self.w.store.gold_owner())
+
+    def test_admission_generation_and_value_precedence(self):
+        self.w.script["silver"] = ["BLOCKED"]
+        self.w.night(job="7", generation="3")
+        row = self.w.row()
+        self.assertEqual(row.status, "FAILED")
+        self.w.store.acquire(self.w.store.guard(), row.execution_id, "7")
+        self.assertIn('"generation":"4"', self.inspect("Fix the cause"))
+        self.fresh()
+        self.w.store.acquire(self.w.store.guard(), self.w.execution(label="manual").execution_id, "7")
+        self.defaults()
+        self.client.run.job_parameters[2].value = "manual"
+        self.client.run.job_parameters[3].value = "3"
+        self.assertIn('"generation":"3"', self.inspect('"label":"manual"'))
+
+    def test_today_complete_after_missed_yesterday(self):
+        self.assertEqual(self.w.night(job="7", label="manual"), {})
+        self.schedule.pause_status = "UNPAUSED"
+        self.schedule.quartz_cron_expression = "0 0 14 * * ?"
+        self.assertIn("scheduled start missing", self.call(INSPECT))
+        self.assertEqual(self.inspect("Nothing to do.").strip(), "Nothing to do.")
