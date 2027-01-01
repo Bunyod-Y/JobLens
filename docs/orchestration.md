@@ -1,6 +1,6 @@
 # Nightly orchestration (Phases 8 and 9)
 
-**Status: validated on Databricks in the `test` environment** with commit `e3456e7`, including durable publication, health recording and the corrected takeover check, see [phase_9_closure.md](phase_9_closure.md). The job is deployed there and its schedule is paused. The version without durable publication is described in [phase_8_closure.md](phase_8_closure.md). The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
+**Status: validated on Databricks in the `test` environment** with commit `e3456e7`, including durable publication, health recording and the corrected takeover check, see [phase_9_closure.md](phase_9_closure.md). The job is deployed there and its schedule is paused. **This repository is ahead of the deployment:** the start at 05:30, the date without arithmetic and the mail after a successful night come with the next one. The version without durable publication is described in [phase_8_closure.md](phase_8_closure.md). The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
 
 One Lakeflow job builds one night: Bronze, Silver, Gold, then a durable publication into private test tables. The accepted services are called unchanged. This package adds what they do not have: one identity for a night, admission of one execution at a time, recovery of earlier nights, and durable page-plan evidence for Gold.
 
@@ -139,7 +139,11 @@ To make the second exception rare, an unanswered question about a right is asked
 
 ## 6. Operator runbook
 
-Start with the message of the first failed task. `metadata_pipeline_executions` holds the run IDs of the night.
+**The operator uses [operations.md](operations.md), not this table.** `tools/ops_recover.py inspect` finds the state and prints the step. The table explains what stands behind it.
+
+* A repair and a start always pass `scope`, `logical_date`, `label` and `generation` explicitly. Whether a repair keeps a date that came from the default is not known.
+* Nobody continues a night, a Gold build or a publication by hand, outside the job. A guard taken that way looks like the guard of the night.
+* No deployment between a failed night and its repair: a repair uses the current job settings.
 
 | Situation | Action |
 | --- | --- |
@@ -150,9 +154,9 @@ Start with the message of the first failed task. `metadata_pipeline_executions` 
 | Gold failed and needs new Bronze data | Start the job with a new `label` |
 | Gold "succeeded but is not ready", "has lost readiness evidence" or "is not ready" | Repair once, in case a read failed. If it persists, a permission or a table changed since the build: start the job with a new `label` |
 | Only `close_execution` failed, everything else is complete | Repair. The closing task checks again and completes the night |
-| "The Gold writer guard is held" | Follow *Interrupted ownership* in [gold_architecture.md](gold_architecture.md), then repair the same job run. Never reset the guard |
+| "The Gold writer guard is held" | Release it with `ops_recover.py`, with Driver approval. **Then the repair of the same job run is mandatory:** the unfinished Gold run would stop every later night. Never reset the guard |
 | "Gold run ... is unfinished" and the guard is free | Repair the job run that started it |
-| "The publisher guard is held" or `publication_ownership_unsettled` | The previous snapshot is still served. Follow section 7 of [snapshot_publisher.md](snapshot_publisher.md): prove that the job run and its statements ended, release exactly the recorded owner with Driver approval, then repair the same job run |
+| "The publisher guard is held" or `publication_ownership_unsettled` | The previous snapshot is still served until it expires. Release the guard with `ops_recover.py`, with Driver approval. Then repair the same job run, or wait: the next night takes over the data. **No separate `reconcile()`:** the repair and the next night do it themselves, and they ask again when a right cannot be read |
 | "The publication tables cannot be read" | Setup script 19 is missing or access failed. Nothing was started |
 | `publication_unsettled` | The publisher guard is free, but the publication did not end cleanly: a write got no answer and was then seen to have landed, taking the guard itself got no answer, or the new snapshot is live and the registry is not finished. Repair the same job run: the publisher reads the state first and continues or refuses. If the repair is refused for another reason, the next night takes over once the end of this job run is proven |
 | The snapshot is `FAILED`, `EXPIRED` or `REVOKED` | It is never published again. Start the job with a new `label` |
@@ -167,20 +171,7 @@ Start with the message of the first failed task. `metadata_pipeline_executions` 
 | "Was not started by this pipeline" | Find the owner. Only its owner finishes or cancels it |
 | Publication is not authorized | Gold stays valid. **A right that is proven denied also withdraws every stored snapshot of the source.** Restore the right with a new permission version, then repair or start with a new `label` |
 
-Recording an operator statement, in a notebook on the deployed files while no night is running:
-
-```python
-import sys
-sys.path.insert(0, repo_root)  # folder that contains data_platform
-from data_platform.orchestration.run_task import session
-from data_platform.orchestration.state import Store
-store = Store(session())
-store.record_review("<bronze run id>", "<what was checked and why it is safe>")
-store.record_termination(
-    "<job run id>", termination_record="<where the end of the run is recorded>",
-    statement_history="<where all its statements are shown as final>",
-    operator="<role>", approval="<Driver approval>", terminated=True, outstanding_statements=0)
-```
+Reviews and termination statements are recorded with `ops_recover.py record`, see [operations.md](operations.md#4-the-steps). The tool checks first whether the statement is allowed. `Store.record_termination` itself cannot check the job run, so it is never called by hand.
 
 ## 7. Deployment
 
@@ -202,11 +193,15 @@ A wheel was rejected, because the publisher finds its contract schema by reposit
 
 **Queueing** is on with `max_concurrent_runs: 1`. A start during a run waits up to 48 hours instead of being lost. If it waited until its date is older than yesterday, `open_execution` refuses it.
 
+**The schedule is active only if `pause_status` in the job file says `UNPAUSED`.** The preset `trigger_pause_status` of the target fills an empty value and never replaces one that is set. A pause in the workspace lasts until the next deployment.
+
 The repository is public. The workspace comes from the CLI profile. Alert addresses belong in `.databricks/bundle/test/variable-overrides.json`, which is ignored by Git:
 
 ```json
 {"alert_emails": ["<address>"]}
 ```
+
+The list gets the mail of every failed and of every successful night. **Without this file the list is empty and nobody is told anything.** It exists only on the computer that deploys. Before each deployment, run `databricks bundle plan -t test -p <profile>`, which starts no compute. Go on only if it shows one changed job, no new and no deleted one.
 
 Every deployment needs Driver approval, as does applying setup scripts. Deploy only from a clean checkout of the approved commit, because the recorded `code_commit` does not show local changes, and never while a run is active.
 

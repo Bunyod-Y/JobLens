@@ -2,6 +2,13 @@
 
 **Status 2027-01-01: accepted by the Driver for test-only operation, started by hand.** The runtime campaign passed, 16 of 16 steps. This is not approval for unattended runs or public publication. The nightly schedule stays PAUSED until stage 8D is approved separately.
 
+**Corrections, 2027-01-01, from the preparation of stage 8D:**
+
+* *Required before the schedule is enabled*, row 6: only `pause_status` in the job file activates the schedule, not the `test` target.
+* *Limitations*, request budget: the fault is wider than described. Two changes at once can also make a stored change look refused, or apply a change more than once. And one writer is enough for a request that was sent but is not counted, after a crash. See [ingestion_recovery.md](ingestion_recovery.md#known-limitation---two-writers-at-once).
+* *Limitations*, cleanup: `VACUUM` alone does not remove deleted bytes, see [durable_publication.md](durable_publication.md#limits).
+* No run has proven that a scheduled night gets its date from the default of that time. The default was replaced, see [orchestration.md](orchestration.md#3-identity-and-parameters).
+
 ## Accepted candidate
 
 | | |

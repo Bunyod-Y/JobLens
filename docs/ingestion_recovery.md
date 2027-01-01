@@ -53,12 +53,37 @@ Recovery = re-running `run_ingestion` with the SAME `run_id` in `run_mode="RECOV
 ## 3. Budget reconciliation policy (fail-safe direction)
 
 * An outstanding reservation with a SKIPPED (never completed) attempt is
-  RELEASED - the request provably never executed.
+  RELEASED. That is right when the crash came before the fetch. **Between the
+  fetch and the consumption it is wrong:** the request was sent and is then
+  counted nowhere. None of the failure points F01 to F08 covers that moment.
 * An UNCERTAIN outcome (F08: consumed but the outcome row was lost) is NEVER
   refunded: consumption stays consumed. Over-spending is the safer failure.
 * F08 therefore intentionally double-consumes on recovery (the crash consumed
   once, the recovery re-executes and consumes again) - documented, tested,
   accepted.
+
+### Known limitation - two writers at once
+
+`request_budget._conditional_update` decides whether its own change took effect
+by looking at the counters afterwards. The check that should recognise its own
+write never matches, so only the direction of the change decides. With one
+writer that is always right. With two at the same time it can be wrong:
+
+| Two changes at once | Possible result |
+| --- | --- |
+| Two reservations | Both callers believe they hold one. More requests than the limit can be sent, although the stored counter stays within it |
+| Two consumptions | One is not stored although both are reported as done |
+| Release and consumption | One is not stored although both are reported as done. A sent request can stay uncounted |
+| Two releases | One is not stored although both are reported as done. A reservation can stay open |
+| Reservation and consumption | A stored change is reported as refused |
+| Reservation and release | The change is applied more than once |
+
+Found offline on 2027-01-01 by trying all orders of two calls. The nightly job
+has one writer and does not reach this. It must be corrected before several
+ingestions run in parallel or a real source is used. Planned: one `UPDATE` with
+the limit in its condition, judged by the number of changed rows. That does not
+correct the release after a sent request, described above: recovery must count
+such an attempt as consumed. This too is required before a real source is used.
 
 ### Known limitation - shared budget accounts
 
@@ -67,8 +92,9 @@ there is no cross-table atomic commit. With ONE budget row shared by several
 runs, `reconcile_run` can release at most
 `min(pending_attempts_of_this_run, reserved_requests)` - it cannot attribute
 an outstanding reservation to ONE specific run without a ledger. Phase 4
-tests use ISOLATED per-execution budget identities, where the release is
-exact. Production will share Adzuna quota across runs.
+tests use ISOLATED per-execution budget identities, where no other run is
+affected. If the crash comes between the reservation and its manifest row,
+nothing is released and the reservation stays open. Production will share Adzuna quota across runs.
 
 **Proposal (NOT implemented - requires approval before any table is created):**
 an append-only reservation ledger (`run_id, request_id, budget_id, reserved_at,
@@ -94,7 +120,8 @@ step per request and was not needed to demonstrate the recovery contracts.
   rows (append-only audit).
 * CAN need re-execution (new charge): the request whose outcome was uncertain
   at the crash point (F02, F08) - the effective-once state stays correct
-  because the replay is charged exactly once more, never twice silently.
+  because the replay is charged once more. The first request can stay uncounted,
+  see section 3.
 * A terminal run (SUCCESS/PARTIAL/FAILED/BLOCKED/CANCELLED) never generates new
   data or charges on re-execution (BR-02).
 

@@ -123,8 +123,8 @@ The schedule stays paused until stage 8D is approved.
 
 ## Limits
 
-* **Deleted bytes stay in the table history** until `VACUUM` removes them, 7 days by default. That is acceptable for private synthetic data. A real takedown needs a rule for this.
-* Nothing removes superseded or expired snapshots. A retention rule is still open.
+* **Deleted bytes stay in the table history.** `VACUUM` removes files that are no longer used, after 7 days by default. These tables have deletion vectors, so a `DELETE` only marks the row. The bytes go only after the file was rewritten as well, for example by `OPTIMIZE`. That is acceptable for private synthetic data. A real takedown needs a rule for this.
+* Nothing removes superseded or expired snapshots. What is kept and for how long is in [operations.md](operations.md#6-retention).
 * This is not public delivery. A public store needs its own adapter or a relay, and a takedown that works without Databricks.
 
 ## Tests

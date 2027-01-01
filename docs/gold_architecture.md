@@ -171,6 +171,12 @@ flag is supported.
 
 ### Interrupted ownership
 
+**For the nightly job use `tools/ops_recover.py` and [operations.md](operations.md).** The
+tool demands the proof of step 2. After the release the same job run must be repaired:
+that continues the build with its original UUID. Never resume it by hand, because its
+guard would then look like the guard of the night. The steps below are for a build
+outside the nightly job.
+
 1. Stop admission of new writers. Record table ID, token, generation, run and
    permanent state. A timeout alone never authorizes takeover.
 2. Confirm the old executor and every outstanding command have terminated,

@@ -335,7 +335,12 @@ What remains: a bounded window. Between the preflight check and the post-activat
 * For the same reason it is kept on such storage when the process is interrupted from outside (`KeyboardInterrupt`, `SystemExit`, a cancelled task): the interruption can hit a write that continues without the publisher.
 * A hard kill leaves the guard owned. Every guarded operation, including `revoke()`, then fails with `PublisherBusy` until an operator releases it. `status()` is read-only and still works, also when the stored pointer is unreadable (it then reports `unreadable: true`). An unreadable pointer is damage from outside the protocol: `revoke()` and `enforce()` proceed past it, everything else stops until an operator removes it.
 
-Recovery after a hard kill or an `UnsettledWrite`:
+**For the nightly job use `tools/ops_recover.py` and [operations.md](operations.md), never these calls.** The tool demands the proof that step 2 asks for. Two steps differ there:
+
+* **No `reconcile()` by hand.** It takes the guard again, and a right that cannot be read at that moment withdraws the live snapshot. The repair of the job run, or the next night, reconciles by itself and asks again.
+* **No `publish()` by hand with the same `run_id`.** The guard would carry the same holder name as the one of the night, and nobody could tell whose it is.
+
+Recovery of a publisher outside the nightly job, after a hard kill or an `UnsettledWrite`:
 
 1. Stop admission of new publishers. Read `guard.inspect()` and record generation, token and holder.
 2. Confirm that the previous process and every request it issued have terminated. If uncertain, leave the guard owned.
@@ -442,7 +447,7 @@ These were found in the repository and are reported here. None was resolved by c
 * `CDN_DISTRIBUTION` is required even for a non-public rehearsal that touches no CDN. Required anyway, so a rehearsal exercises the same gate as a publication.
 * `PUBLIC_SKILL_ANALYTICS` is not required for the `skill_ids` on cards or the skill facet, because GL-31 does not list it. Whether per-listing skill ids count as skill analytics is a licensing question.
 * The snapshot id is `gold_` plus the run UUID in hex, so the run UUID is visible in public paths although the key `run_id` is forbidden in artifacts.
-* Retention is unspecified. Nothing deletes `SUPERSEDED`, `EXPIRED` or `FAILED` version folders; only a takedown removes files.
+* For the test environment, retention is set in [operations.md](operations.md#6-retention). Nothing deletes `SUPERSEDED`, `EXPIRED` or `FAILED` version folders; only a takedown removes files.
 * Timestamps are emitted in `.sssZ` form only; both contract v1 forms are accepted on verification.
 * The Spark adapters were written against the Gold and permission modules as they are and exercised with mocks only.
 
@@ -456,7 +461,7 @@ These were found in the repository and are reported here. None was resolved by c
 - [ ] `ENVIRONMENT="production"` and `ALLOW_PUBLICATION=True` by code release. `ALLOW_PUBLIC_METRICS` stays `False`.
 - [ ] Scheduling: `publish` after Gold, `enforce()` at an agreed cadence, alerts on `RegistryInconsistent`, `UnsettledWrite`, `PublisherBusy`, `FAILED` and `purge_required`.
 - [ ] CDN: per-object `Cache-Control` honoured, pointer verified `no-store` end to end, purge API wired, compression configured (the budget counts uncompressed bytes).
-- [ ] Retention policy for old version folders.
+- [ ] An operation that removes old version folders, and a retention policy for a public store.
 - [ ] Spark adapters run in an authorized test session.
 - [ ] SNAP-07 run end to end with the frontend; `test_reader_compat.py` run in CI with the web dependencies installed.
 - [ ] Operator runbook for guard recovery (section 7).

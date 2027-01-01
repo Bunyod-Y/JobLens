@@ -143,8 +143,8 @@ reserve-before-call on EVERY active window row of the identity; guarded
 single-row optimistic UPDATEs (compare-and-swap on both counters) so racing
 reservations cannot overspend a limit (BR-19: 8 racers, limit 3, exactly 3
 commit). This holds for the stored counter. In a race a caller can still be told
-that it has a reservation although another writer won, see *Limitations* in
-[phase_9_closure.md](phase_9_closure.md). Consume moves reserved->consumed only with an outstanding reservation
+that it has a reservation although another writer won, see
+[ingestion_recovery.md](ingestion_recovery.md#known-limitation---two-writers-at-once). Consume moves reserved->consumed only with an outstanding reservation
 (BR-18); release rolls back pre-fetch aborts; `reconcile_run` restores a
 crashed run's state. See `docs/ingestion_recovery.md` for the honest limits.
 
