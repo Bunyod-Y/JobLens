@@ -11,7 +11,8 @@ resources:
 
       # Keep PAUSED: enabling the schedule (stage 8D) needs its own Driver approval.
       schedule:
-        quartz_cron_expression: "0 0 3 * * ?"
+        # 05:30 in Tashkent is 00:30 UTC of the same day, see logical_date below.
+        quartz_cron_expression: "0 30 5 * * ?"
         timezone_id: Asia/Tashkent
         pause_status: PAUSED
 
@@ -24,14 +25,19 @@ resources:
       timeout_seconds: 18000
       performance_target: STANDARD
 
+      # A missed start sends nothing. So every successful run sends a mail too: no mail in the
+      # morning means that somebody has to look.
       email_notifications:
+        on_success: ${var.alert_emails}
         on_failure: ${var.alert_emails}
         no_alert_for_skipped_runs: false
 
       parameters:
-        # Trigger times are UTC. 03:00 in Tashkent is 22:00 UTC of the previous day.
+        # Trigger times are UTC. At the scheduled time the UTC date is also the Tashkent date, so
+        # no date arithmetic is needed (a Beta feature of Databricks). A manual start between
+        # 00:00 and 05:00 in Tashkent would name yesterday: always pass the date explicitly.
         - name: logical_date
-          default: "{{(job.trigger.time + 5.hours).iso_date}}"
+          default: "{{job.trigger.time.iso_date}}"
         - name: scope
           default: "mock:GB:data_engineer"
         - name: label

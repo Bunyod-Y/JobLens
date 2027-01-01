@@ -70,7 +70,7 @@ this entire plan. Omission yields UNKNOWN. Never infer a total from retrieved ro
 Only fully successful unique contiguous page numbers starting at 1, a matching
 Bronze checkpoint spanning the whole requested UTC period and exact totals qualify.
 Retries, offsets, gaps, unstable totals and mismatches are conservative failures.
-Hourly window boundaries matter. A seven-day lookback ending at 22:00 UTC does
+Hourly window boundaries matter. A seven-day lookback ending during a day, such as 00:30 UTC, does
 not cover seven complete calendar days ending at the preceding midnight.
 
 ## Input and permission boundary

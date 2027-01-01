@@ -1,5 +1,5 @@
 -- 01_create_catalog.sql
--- JobLens infrastructure DDL. Executed 2026-12-24 by bunyodyokubov3102@gmail.com.
+-- JobLens infrastructure DDL. Executed 2026-12-24 by the project owner.
 -- Idempotent: safe to rerun. Managed storage only (Free Edition, no custom storage locations).
 
 CREATE CATALOG IF NOT EXISTS joblens
