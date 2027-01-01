@@ -9,7 +9,7 @@ no knowledge of the code. Sections 6 and 7 are policy. The rest is reference.
 
 Times are Tashkent time. A night starts at 05:30 and publishes at about 05:48. Its
 snapshot expires 30 hours later, at about 11:48 the next day. **If a night fails,
-about six hours remain before no snapshot is live.** That is a gap in a test
+at most about six hours remain before no snapshot is live.** That is a gap in a test
 environment and never a reason to skip a check or an approval.
 
 **Not proven on Databricks yet:** `ops_recover.py` has only been tested offline. With this
@@ -82,6 +82,11 @@ stays: call the Driver.
 first and wait for the answer. An error code can stand in front of the text, for example
 `silver_blocked. Fix the cause first`. Skip it, except for `gold_not_ready`.
 
+**Before you repair or start anything, read the message of the first failed task.** If it
+speaks of a missing right, or you cannot tell what it means, run none of the printed commands
+and call the Driver. This counts more than the table and more than every error code, see *A
+missing right is always a stop* in section 5.
+
 | `Next step:` says | Meaning | Who decides | Do |
 | --- | --- | --- | --- |
 | `Nothing to do` | The night is complete and its snapshot is live | | Nothing |
@@ -89,8 +94,8 @@ first and wait for the answer. An error code can stand in front of the text, for
 | `Fix the cause first` | The night stopped for a reason that a repair does not remove. **If `inspect` also lists an unfinished run of `gold`, waiting does not help** | **Driver**, unless you know that the cause is already **fixed** | Section 4.1, or wait |
 | `Repair the same job run` | The night stopped. Repairing continues it. **If `inspect` also lists an unfinished run of `gold`, the repair is mandatory:** waiting does not help | This morning's night: you. **An earlier night: Driver** | Section 4.1 |
 | `Waiting helps only with complete evidence` | The night stopped. **Repair it, do not wait.** A repair needs no proof, also if `inspect` shows `TERMINATED UNVERIFIED`. Section 4.4 is not needed. Only the next night would need the proof. Exception: after the release of the publisher guard you may also wait, see section 4.3 | This morning's night: you. **An earlier night: Driver** | Section 4.1 |
-| `gold_not_ready. Repair once` | A read may have failed | This morning's night: you. **An earlier night: Driver** | Section 4.1, once |
-| `gold_not_ready persists` | The repair did not help. Another one is useless | Waiting: you. Starting: **Driver,** because a permission may have changed | Wait for the next night, or section 4.2 |
+| `gold_not_ready. Repair once` | Gold could not be confirmed as ready. **This code can also hide a publication that was refused because of a right** | You, only for this morning's night and only if the first failed task shows the Gold message in section 5. **Everything else: Driver** | Section 4.1, once |
+| `gold_not_ready persists` | The repair did not help. Another one is useless | Waiting: you. Starting: **always the Driver,** because a permission may have changed | Wait for the next night, or section 4.2 |
 | `Start today's night` | The night never started, or it can no longer be repaired | You | Section 4.2 |
 | `Do not repair a dead snapshot` | Its snapshot can never be published again. **A repair would always be refused** | You. **If the message speaks of a right: Driver,** see section 5 | Section 4.2, or wait for the next night |
 | `Nothing blocks the next night` | Nothing is stuck, but the snapshot of the newest night is not live: it expired, was withdrawn, or an older one was restored | You. **After a rollback or a revocation: Driver** | Wait, or section 4.2 |
@@ -136,16 +141,17 @@ packages. A release then answers `Refused: Jobs client unavailable`.
 2. If `inspect` says `Fix the cause first`, do not repair until you know that the cause is
    **fixed**. Knowing the cause is not enough. Send the message to the Driver, who has it
    fixed.
-3. **If it is not this morning's night, or if the message speaks of an authorization, a
-   permission, a grant or a right, ask the Driver before you repair.**
+3. **Ask the Driver before you repair,** if it is not this morning's night, if the message
+   speaks of an authorization, a permission, a grant or a right, or if it is unclear. Only the
+   Gold message in section 5 is excepted, once.
 4. Run the printed `databricks jobs repair-run` command. If a message asks for a *higher
    generation*: the printed command already contains it.
 5. A repair takes 4 to 17 minutes. Then run `inspect` again.
 
 ### 4.2 Start today's night
 1. If a night failed, read the message of its first failed task. **If it speaks of an
-   authorization, a permission, a grant or a right, start nothing and call the Driver,** see
-   section 5.
+   authorization, a permission, a grant or a right, or if it is unclear, start nothing and
+   call the Driver,** see section 5.
 2. A missing start is expected only on the day of the activation, before the first 05:30
    start. On any other day, if the check said `scheduled start missing`, open the page of the
    job in the workspace. Is the schedule active, and is there a message? Tell the Driver the same day. If the start is
@@ -164,8 +170,10 @@ packages. A release then answers `Refused: Jobs client unavailable`.
    This is a dry run and writes nothing. It prints the approval text, for example
    `RELEASE GOLD GENERATION 7 JOB RUN 123`.
 2. Send the Driver the complete output and ask for approval of exactly this text. If it is
-   not this morning's night, or if you already repaired or started something today, ask in the
-   same message for the repair that follows. **No answer, or a no:** release and repair
+   not this morning's night, if you already repaired or started something today, or if the
+   message of the first failed task speaks of a right or is unclear, ask in the same message
+   for the repair that follows, and send that message too. Without approval of the repair, do
+   not run it after the release. **No answer, or a no:** release and repair
    nothing. The guard stays held and the next nights are refused, which does no harm. Ask
    again the next morning. After a no, the Driver says what happens next.
 3. After the approval, run the same command again and add the three options:
@@ -180,11 +188,14 @@ New-Item -ItemType Directory -Force "$HOME\joblens-receipts" | Out-Null
 
 4. Read the answer:
 
+**`Do not repair` comes before every other row,** also before 11:35. Then the snapshot is dead
+or the job run is gone, and no repair command is printed.
+
 | It says | Then |
 | --- | --- |
+| `released` and `Do not repair` | Repair nothing. Run `inspect`. It prints the command for a new night, if one is possible |
 | `released`, Gold | **The repair is mandatory.** Run the repair command printed there at once, without another `inspect` in between. Without it every later night is refused. If it prints `Call the Driver` instead, do that |
-| `released`, publisher | Before 11:35 Tashkent time run the repair command printed there. The tool does not print this limit. Later you may repair or wait. If you wait, `inspect` recommends the repair until the next night is complete. That is expected |
-| `released` and `Do not repair` | Run `inspect`. It prints the command for a new night |
+| `released`, publisher, and a repair command is printed | Before 11:35 Tashkent time run the repair command printed there. The tool does not print this limit. Later you may repair or wait. If you wait, `inspect` recommends the repair until the next night is complete. That is expected |
 | `outcome unknown: run inspect, do not repeat` | The change got no answer, so nobody knows yet whether it happened. Do not run the same command again. Run `inspect` first. **If it prints only the repair, the release worked:** run the repair, for Gold it is mandatory. **If it prints the release again, the guard is still held:** start anew at step 1, with a new dry run and a new approval. That is safe and need not wait for the receipt. Tell the Driver the same day, and keep the receipt as described below |
 | `Write confirmed. Run inspect again` | The write worked. Run `inspect` and follow it |
 | `Refused: ...` | Nothing was written. Run `inspect`. If the refusal stays, call the Driver |
@@ -284,12 +295,19 @@ During a longer pause `stale health` and `snapshot expired` are expected.
 * **A missing right is always a stop.** If a message speaks of an authorization, a permission, a
   grant or a right, repair and start nothing and call the Driver, whatever the column *Who
   decides* says. The same message appears when a right was denied and when it could only not be
-  read, so you cannot tell which it was. The Driver has the registry checked: `REVOKED` means
+  read, so you cannot tell which it was. An unclear message counts as a missing right. This
+  overrides the code and every command that `inspect` or `release` prints, also a repair that
+  is called mandatory. The Driver has the registry checked: `REVOKED` means
   denied, `SUPERSEDED` with the reason `authorization could not be verified` means not read.
   After a denial nobody starts anything before the right is granted again. Without an answer
-  the system publishes nothing, which is safe. Only `gold_not_ready` is different: its message
-  always names a permission as an example. One repair is allowed there, because it checks all
-  rights again. After `gold_not_ready persists` call the Driver.
+  the system publishes nothing, which is safe.
+* **The only exception is this Gold message:** `gold run ... succeeded but is not ready; if this
+  persists, for example after a permission got a new version, start the job with a new label`.
+  It names a permission only as an example. If the first failed task shows exactly this, and
+  `inspect` says `gold_not_ready. Repair once`, you may repair this morning's night once. The
+  code `gold_not_ready` alone is not enough: a night also gets it when its publication was
+  refused, for example with `publication is not authorized`. Then call the Driver. To start a
+  night with a new label after `gold_not_ready persists`, always ask the Driver.
 * **Quota used up** (Databricks says that compute is not available): do nothing that day.
   The next morning run `inspect`. Keep the message and the state of the run for the Driver.
 * The automatic proof works for 30 days after a run started. Databricks deletes job runs

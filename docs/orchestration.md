@@ -144,6 +144,7 @@ To make the second exception rare, an unanswered question about a right is asked
 * A repair and a start always pass `scope`, `logical_date`, `label` and `generation` explicitly. Whether a repair keeps a date that came from the default is not known.
 * Nobody continues a night, a Gold build or a publication by hand, outside the job. A guard taken that way looks like the guard of the night.
 * No deployment between a failed night and its repair: a repair uses the current job settings.
+* **A right that was denied, revoked or could not be verified, or an unclear failure, overrides this table, the error code and every printed command.** Nobody repairs or starts before the Driver has approved it.
 
 | Situation | Action |
 | --- | --- |
@@ -152,14 +153,14 @@ To make the second exception rare, an unanswered question about a right is asked
 | "Does not prove the page plan" | Usually Bronze crashed during a page request. Its data is kept, but Gold accepts only one clean request per page. Repair with a higher `generation` |
 | "No usable page plan" | The source reported no pages or no total. Nothing was started. Fix the source, then repair |
 | Gold failed and needs new Bronze data | Start the job with a new `label` |
-| Gold "succeeded but is not ready", "has lost readiness evidence" or "is not ready" | Repair once, in case a read failed. If it persists, a permission or a table changed since the build: start the job with a new `label` |
+| Gold "succeeded but is not ready", "has lost readiness evidence" or "is not ready" | Repair once, in case a read failed. Without Driver approval only if the first failed task shows the generic message "succeeded but is not ready". **The code `gold_not_ready` alone proves nothing:** the closing task checks Gold before the publication, so it can hide a publication that was not authorized. If it persists, a permission or a table changed since the build: with Driver approval, start the job with a new `label` |
 | Only `close_execution` failed, everything else is complete | Repair. The closing task checks again and completes the night |
 | "The Gold writer guard is held" | Release it with `ops_recover.py`, with Driver approval. **Then the repair of the same job run is mandatory:** the unfinished Gold run would stop every later night. Never reset the guard |
 | "Gold run ... is unfinished" and the guard is free | Repair the job run that started it |
-| "The publisher guard is held" or `publication_ownership_unsettled` | The previous snapshot is still served until it expires. Release the guard with `ops_recover.py`, with Driver approval. Then repair the same job run, or wait: the next night takes over the data. **No separate `reconcile()`:** the repair and the next night do it themselves, and they ask again when a right cannot be read |
+| "The publisher guard is held" or `publication_ownership_unsettled` | **The guard does not say which snapshot is live.** The pointer may already name the new one. Before you say what is available, check the pointer, the status and a pending withdrawal in the registry, and the expiry. `inspect` prints the pointer, the published records and the expiry. Release the guard with `ops_recover.py`, with Driver approval. **If the tool then says `Do not repair`, repair nothing.** Otherwise repair the same job run, or wait: the next night takes over the data. **No separate `reconcile()`:** the repair and the next night do it themselves, and they ask again when a right cannot be read |
 | "The publication tables cannot be read" | Setup script 19 is missing or access failed. Nothing was started |
 | `publication_unsettled` | The publisher guard is free, but the publication did not end cleanly: a write got no answer and was then seen to have landed, taking the guard itself got no answer, or the new snapshot is live and the registry is not finished. Repair the same job run: the publisher reads the state first and continues or refuses. If the repair is refused for another reason, the next night takes over once the end of this job run is proven |
-| The snapshot is `FAILED`, `EXPIRED` or `REVOKED` | It is never published again. Start the job with a new `label` |
+| The snapshot is `FAILED`, `EXPIRED` or `REVOKED` | It is never published again. Start the job with a new `label`. After `REVOKED` only with Driver approval, and only when the right is granted again |
 | "The snapshot was superseded" and nothing is live | The rights could not be read right after the activation. **The message is the same as after a denial,** so read the reason in the publication registry first: it must say that the authorization could not be verified. Restore the access. Then, with Driver approval, start the job with a new `label`, or restore the snapshot with an explicit rollback while it has not expired |
 | `publication_not_live` | The snapshot expired before the night was closed, or something changed the pointer after the publication, for example a revocation. Check the publication registry before a repair |
 | "Health ... is not completely recorded" | The night is settled. The message names the parts that exist. Fix the access, then repair `close_execution` |
