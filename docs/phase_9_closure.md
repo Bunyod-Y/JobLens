@@ -1,8 +1,8 @@
 # Phase 9 closure record
 
-**Status 2027-01-01: the runtime campaign passed, 16 of 16 steps. Driver acceptance of this record is pending.** It is not approval for unattended runs or public publication. The nightly schedule stays PAUSED until stage 8D is approved separately.
+**Status 2027-01-01: accepted by the Driver for test-only operation, started by hand.** The runtime campaign passed, 16 of 16 steps. This is not approval for unattended runs or public publication. The nightly schedule stays PAUSED until stage 8D is approved separately.
 
-## Candidate
+## Accepted candidate
 
 | | |
 | --- | --- |
@@ -91,7 +91,16 @@ The campaign that passed was interrupted twice and continued with the same comma
 
 One low finding stays open too: if only the last release of the publisher guard gets no answer after a refused publication, the error names the refusal, and the open release is an added note. The guard is kept correctly.
 
-**The three commits after `6f0fbe0` were tested by their author and had no independent review.** Of the deployed files they change one, `data_platform/publishing/delta_adapters.py`.
+**The three commits after `6f0fbe0`** were reviewed after the campaign and before the acceptance, by fresh AI reviewers with a second opinion on every finding, not by an outside person. They change one deployed file, `data_platform/publishing/delta_adapters.py`. The review found **no defect in deployed code**, and all 16 receipts stay valid. 13 low findings are open:
+
+* **Seven in the campaign tool.** Correct them before another campaign:
+  * If a case of step 6 or 13 fails and the Spark session is lost right after it, the campaign pauses without recording the failure, and a repetition could pass. This campaign had no pause in these steps.
+  * With a dead network or throttling, a pause can come after up to 3.6 hours instead of ten minutes.
+  * Step 5 can pause although it cannot be repeated.
+  * Step 5 accepts a conflict name outside the list if the client delivers only the class. Both names seen here are in the list.
+  * Steps 5 and 6 use the decision of the adapter, but their own copy of its write function. How the adapter counts unknown writes is covered by local tests only.
+  * A lost answer to a cancellation, or the loss of only the second session, can end a campaign with a wrong `FAIL`.
+* **Six missing tests.** The code is correct, but no test would notice the loss of some safeguards, for example of three of the four conflict classes. Add them before `delta_adapters.py` or the tool is changed again.
 
 ## Receipts
 
@@ -137,7 +146,7 @@ What [phase_8_closure.md](phase_8_closure.md) asked for, and where it stands:
 
 | # | Requirement | State |
 | ---: | --- | --- |
-| 1 | Durable publication, accepted by the Driver | Shown in `test`. **Acceptance pending** |
+| 1 | Durable publication, accepted by the Driver | Done. Shown in `test` and accepted on 2027-01-01 |
 | 2 | An alert address | Done. Set privately, one address, message confirmed |
 | 3 | An operator who can follow the runbook | **Open.** This person should also run the check every day, because a missed start sends no alert |
 | 4 | A decision on takeover | One successful automatic takeover was the condition. Shown |

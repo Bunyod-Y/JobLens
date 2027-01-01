@@ -48,7 +48,7 @@ The same command without `--stop-after`, or with a later step, continues from th
 
 **If Databricks gives no answer** (sign-in refused, quota or rate limit, server error, no connection), the campaign pauses and writes no receipt. Losing sight of a run is no verdict about it. Runs that were started go on, and the repeated command finds them.
 
-* A question about a job run is repeated for ten minutes before the campaign pauses.
+* A question about a job run is repeated for ten minutes before the campaign pauses. **Known fault:** without a network, or when Databricks throttles, the SDK repeats each question itself, and the pause can come after up to 3.6 hours. This and other open findings are in [phase_9_closure.md](phase_9_closure.md#local-evidence). Correct them before another campaign.
 * If a step fails, the campaign first checks whether its Spark session still answers. If not, it pauses instead of writing `FAIL`. Steps 3 to 5 are the exception: they cannot be repeated.
 * A pause in step 9 **before** the cancellation can lose the campaign, because the night goes on and ends. Repeat the command at once.
 * An outage that is over again when the check runs can still end a script of step 13 as failed.
