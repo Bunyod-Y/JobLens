@@ -1,6 +1,6 @@
 # JobLens Infrastructure Setup Runbook
 
-Implemented 2026-12-24 by `bunyodyokubov3102@gmail.com` on Databricks Free Edition (serverless, AWS, metastore `aws_us_east_2`).
+Implemented 2026-12-24 by the project owner on Databricks Free Edition (serverless, AWS, metastore `aws_us_east_2`).
 
 ## What exists after Phase 2 (ACTUAL)
 
@@ -19,7 +19,7 @@ All statements use `IF NOT EXISTS` and were re-run during validation to prove id
 ## Privilege assessment (as of Phase 2)
 
 * Metastore grants verified via `SHOW GRANTS ON METASTORE`: the workspace admins group explicitly holds `CREATE CATALOG` (this is how catalog creation was authorized — not an assumption from membership).
-* Catalog `joblens` and all six schemas: owner = `bunyodyokubov3102@gmail.com` (creator). No additional grants exist on them; nothing was granted to account users or workspace users.
+* Catalog `joblens` and all six schemas: owner = the account of the project owner (creator). No additional grants exist on them; nothing was granted to account users or workspace users.
 * Single-user administrator: the current user retains effective write privileges on every schema, including production schemas. **Test isolation is therefore NOT enforced through Unity Catalog today.** It is enforced by application configuration (see below). This is documented, not hidden.
 
 Recommended future model (Phase 8+, needs approval): create a service principal as job execution identity; grant it write only on `joblens.*` production schemas it needs; keep the human user as owner/admin without routine write; a separate test identity writes only to `joblens.test`. That converts logical isolation into security isolation.

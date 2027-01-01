@@ -47,7 +47,7 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 
 | Parameter | Default | Use |
 | --- | --- | --- |
-| `logical_date` | Trigger time plus 5 hours, as a date | The Tashkent date. 03:00 there is 22:00 UTC of the previous day |
+| `logical_date` | UTC date of the trigger time | The Tashkent date. The job starts at 05:30 there, 00:30 UTC of the same day, so both dates are equal. **A manual start always passes the date explicitly:** between 00:00 and 05:00 in Tashkent the default would name yesterday |
 | `scope` | `mock:GB:data_engineer` | The only configured scope |
 | `label` | `scheduled` | A different label is a different execution of the same date |
 | `generation` | `0` | Raise in a repair to replace a stage that ended without success |
@@ -58,7 +58,7 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 * `scope` must be configured. A scope that is retired (`RETIRED_SCOPES`) or was deleted cannot start, and its unfinished nights stop the pipeline. To settle them, configure the scope again, finish the night, then retire it.
 * One role per country: Gold treats a later Bronze run of another role in the same source and country as a competing write.
 
-**Gold inputs.** The cutoff is the exact start of the Bronze run. The period is the seven complete UTC days before it, which needs a Bronze lookback of 8 days: at 22:00 UTC a 7-day window leaves a gap. The page plan is recorded before the fetch and compared after it. It must have at least one page and a known total. The request manifest must then prove it: exactly one successful attempt for each of the pages 1 to N, of this source and scope, with nonnegative record counts that add up to the total. Otherwise the night stops before Silver, because Gold would end `FAILED`.
+**Gold inputs.** The cutoff is the exact start of the Bronze run. The period is the seven complete UTC days before it, which needs a Bronze lookback of 8 days: a 7-day window that ends during a day leaves a gap. The page plan is recorded before the fetch and compared after it. It must have at least one page and a known total. The request manifest must then prove it: exactly one successful attempt for each of the pages 1 to N, of this source and scope, with nonnegative record counts that add up to the total. Otherwise the night stops before Silver, because Gold would end `FAILED`.
 
 ## 4. Execution states
 

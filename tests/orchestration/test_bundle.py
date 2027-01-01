@@ -1,4 +1,5 @@
 """The deployment definition. Offline: nothing here contacts a workspace."""
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 import re
@@ -16,7 +17,7 @@ try:
 except ImportError:
     jsonschema = None
 
-from data_platform.orchestration import stages
+from data_platform.orchestration import context, stages
 
 ROOT = Path(__file__).resolve().parents[2]
 BUNDLE, JOB = ROOT / "databricks.yml", ROOT / "resources" / "nightly_snapshot.job.yml"
@@ -42,8 +43,8 @@ class Definition(unittest.TestCase):
                 self.assertEqual(needs, expected)
                 self.assertEqual(self.tasks[name].get("run_if"), "ALL_DONE" if name == order[-1] else None)
 
-    def test_schedule_is_paused_at_three_in_tashkent(self):
-        self.assertEqual(self.job["schedule"], {"quartz_cron_expression": "0 0 3 * * ?",
+    def test_schedule_is_paused_at_half_past_five_in_tashkent(self):
+        self.assertEqual(self.job["schedule"], {"quartz_cron_expression": "0 30 5 * * ?",
                                                 "timezone_id": "Asia/Tashkent", "pause_status": "PAUSED"})
         self.assertFalse({"trigger", "triggers", "continuous"} & set(self.job))
 
@@ -79,8 +80,33 @@ class Definition(unittest.TestCase):
 
     def test_job_parameters(self):
         self.assertEqual({item["name"]: item["default"] for item in self.job["parameters"]}, {
-            "logical_date": "{{(job.trigger.time + 5.hours).iso_date}}", "scope": "mock:GB:data_engineer",
+            "logical_date": "{{job.trigger.time.iso_date}}", "scope": "mock:GB:data_engineer",
             "label": "scheduled", "generation": "0"})
+
+    def test_the_utc_date_of_a_scheduled_start_is_the_tashkent_date(self):
+        """The default date has no arithmetic. That is right only while both dates are the same."""
+        second, minute, hour = map(int, self.job["schedule"]["quartz_cron_expression"].split()[:3])
+        self.assertEqual(self.job["schedule"]["timezone_id"], "Asia/Tashkent")
+        offset = context.SCHEDULE_OFFSET
+        for day in (date(2026, 12, 31), date(2027, 1, 1), date(2028, 2, 29)):
+            planned = datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=timezone(offset))
+            default = planned.astimezone(timezone.utc).date().isoformat()  # what Databricks fills in
+            execution = context.parse_execution(
+                scope="mock:GB:data_engineer", logical_date=default, label="scheduled", generation="0",
+                job_run_id="1", code_commit="a" * 40)
+            with self.subTest(day=day):
+                self.assertEqual(execution.logical_date, day)
+                context.require_current(execution, planned.astimezone(timezone.utc))  # on time
+                context.require_current(execution, planned.astimezone(timezone.utc) + timedelta(hours=40))  # queued
+                # Bronze starts a little later and still covers the seven whole UTC days before.
+                bronze = planned.astimezone(timezone.utc) + timedelta(minutes=3)
+                period = context.gold_dates(round(bronze.timestamp() * 1_000_000))
+                first = day - timedelta(days=7)
+                self.assertEqual((period["period_start"], period["period_end"]), (first.isoformat(), default))
+                self.assertLessEqual(bronze - timedelta(days=context.LOOKBACK_DAYS),
+                                     datetime(first.year, first.month, first.day, tzinfo=timezone.utc))
+                with self.assertRaises(ValueError):  # a day later it names an old night
+                    context.require_current(execution, planned.astimezone(timezone.utc) + timedelta(hours=48))
 
     def test_there_is_only_a_paused_test_target(self):
         self.assertEqual(self.bundle["targets"], {
@@ -90,9 +116,9 @@ class Definition(unittest.TestCase):
         found = [path for pattern in self.bundle["include"] for path in ROOT.glob(pattern)]
         self.assertEqual(found, [JOB])
 
-    def test_failed_and_skipped_runs_alert(self):
+    def test_every_outcome_sends_a_mail_to_the_private_list(self):
         self.assertEqual(self.job["email_notifications"], {
-            "on_failure": "${var.alert_emails}", "no_alert_for_skipped_runs": False})
+            "on_success": "${var.alert_emails}", "on_failure": "${var.alert_emails}", "no_alert_for_skipped_runs": False})
 
     def test_the_job_outlasts_its_tasks(self):
         self.assertGreaterEqual(self.job["timeout_seconds"], sum(t["timeout_seconds"] for t in self.tasks.values()))
