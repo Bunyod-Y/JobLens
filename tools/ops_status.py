@@ -1,10 +1,11 @@
 """Read nightly Jobs and Files metadata only. No compute dependencies."""
 import argparse
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import islice
 import json
 from pathlib import Path
+import re
 import sys
 
 if __name__ == "__main__":
@@ -45,6 +46,33 @@ def alert_count(settings):
     return len(addresses)
 
 
+TASHKENT = timezone(timedelta(hours=5))
+
+
+def scheduled_start(jobs, job_id, schedule, now):
+    """Check only the latest daily start whose grace period has elapsed."""
+    cron = getattr(schedule, "quartz_cron_expression", None)
+    match = isinstance(cron, str) and re.fullmatch(r"([0-9]{1,2}) ([0-9]{1,2}) ([0-9]{1,2}) [*] [*] [?]", cron)
+    if not match or getattr(schedule, "timezone_id", None) != "Asia/Tashkent":
+        return "UNKNOWN", "schedule not understood"
+    second, minute, hour = map(int, match.groups())
+    cutoff = now.astimezone(TASHKENT) - timedelta(minutes=30)
+    try:
+        planned = cutoff.replace(hour=hour, minute=minute, second=second, microsecond=0)
+    except ValueError:
+        return "UNKNOWN", "schedule not understood"
+    if planned > cutoff:
+        planned -= timedelta(days=1)
+    since = int((planned - timedelta(minutes=1)).timestamp()) * 1000
+    runs = jobs.list_runs(job_id=job_id, start_time_from=since)
+    for count, run in enumerate(islice(runs, 101), 1):
+        if value(getattr(run, "trigger", None)) == "PERIODIC":
+            return "OK", "scheduled start found"
+        if count > 100:
+            return "UNKNOWN", "scheduled start search exceeded 100 runs"
+    return "CRITICAL", "scheduled start missing"
+
+
 def job_checks(jobs, now, expect_paused, add):
     matches = list(islice(jobs.list(name=JOB), 2))
     if len(matches) != 1 or not matches[0].job_id:
@@ -63,16 +91,14 @@ def job_checks(jobs, now, expect_paused, add):
     if not alert_count(settings):
         add("WARN", "no failure alert address")
 
-    latest = next(iter(jobs.list_runs(job_id=job_id, limit=1)), None)
-    if latest is None:
-        add("CRITICAL" if active else "UNKNOWN", "no runs")
-        return
     if active:
-        latest_age = age(now, latest)
-        if latest_age is None:
-            add("UNKNOWN", "latest start unavailable")
-        elif latest_age > FRESH_HOURS:
-            add("CRITICAL", "no recent start")
+        try:
+            add(*scheduled_start(jobs, job_id, settings.schedule, now))
+        except Exception:
+            add("UNKNOWN", "Jobs unavailable")
+    elif next(iter(jobs.list_runs(job_id=job_id, limit=1)), None) is None:
+        add("UNKNOWN", "no runs")
+        return
     # A queued run can hide both an older active run and the last completed result.
     for run in jobs.list_runs(job_id=job_id, active_only=True):
         active_age = age(now, run)
