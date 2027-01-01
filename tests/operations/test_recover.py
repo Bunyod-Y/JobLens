@@ -1100,3 +1100,35 @@ class Recovery(unittest.TestCase):
         self.schedule.quartz_cron_expression = "0 0 14 * * ?"
         self.assertIn("scheduled start missing", self.call(INSPECT))
         self.assertEqual(self.inspect("Nothing to do.").strip(), "Nothing to do.")
+
+    def test_cancelled_repair_cannot_cover_foreign_guard(self):
+        for kind, invalid in product(("gold", "publisher"), ("skipped", "reversed")):
+            self.fresh()
+            self.hold(kind)
+            table = "gold_writer_guard" if kind == "gold" else "publisher_guard"
+            self.w.now += timedelta(hours=4)
+            self.spark.run(f"UPDATE metadata_{table} SET generation=2, owner=:o, acquired_at=:a",
+                           o=uuid4().hex, a=(END + 3600000) * 1000)
+            guard = ops.read_guard(self.spark, kind)
+            run = self.client.run
+            later = repair()
+            later.start_time, later.end_time = END + 7200000, END + 10800000
+            run.repair_history = [later]
+            run.end_time = later.end_time
+            if invalid == "skipped":
+                task = part(73, end=later.end_time, legacy="SKIPPED", result="UPSTREAM_CANCELED",
+                            code="UPSTREAM_CANCELED")
+                task.start_time = 0
+            else:
+                task = part(73, end=later.end_time - 1000)
+                task.start_time = task.end_time + 1
+                self.client.pages[0] = [*self.client.pages[0], statement(run="7", task="73")]
+            task.task_key = "build_gold" if kind == "gold" else "rehearse_publication"
+            run.tasks.append(task)
+            with self.subTest(kind=kind, invalid=invalid, action="inspect"):
+                self.assertEqual(self.inspect(ops.PAUSE).strip(), ops.PAUSE)
+            with self.subTest(kind=kind, invalid=invalid, action="release"):
+                args = ["release", kind, "--job-run", "7", "--generation", "2", "--start-compute"]
+                self.refuse("guard taken after the run ended. " + ops.PAUSE, args,
+                            f"RELEASE {kind.upper()} GENERATION 2 JOB RUN 7")
+                self.assertEqual(ops.read_guard(self.spark, kind), guard)

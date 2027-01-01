@@ -157,7 +157,7 @@ def guard_covered(guard, answer, statement, run, kind):
         return type(cutoff) is int and guard.acquired <= cutoff
     # A later repair can extend the run past an unrelated acquisition.
     task_key = {"gold": "build_gold", "publisher": "rehearse_publication"}[kind]
-    return any(key == task_key and start is not None and end is not None
+    return any(key == task_key and start and end and 0 < start <= end
                and start * 1000 <= guard.acquired <= end * 1000
                for key, start, end in attempts(run))
 
