@@ -313,12 +313,54 @@ class Conflicts(Case):
             self.guard.acquire("publish")
         self.assertEqual(self.spark.count, 1)  # a publisher never waits for the guard
 
+    def test_conflict_allowlist(self):
+        self.assertCountEqual(da.CONFLICT_TYPES, [
+            "ConcurrentWriteException", "ConcurrentAppendException",
+            "ConcurrentDeleteReadException", "ConcurrentDeleteDeleteException",
+        ])
+        self.assertSetEqual(da.CONFLICTS, {
+            "DELTA_CONCURRENT_WRITE",
+            "DELTA_CONCURRENT_APPEND",
+            "DELTA_CONCURRENT_APPEND.ALLOTTED_TIME_EXCEEDED",
+            "DELTA_CONCURRENT_APPEND.CHANGE_TYPE_COLUMN",
+            "DELTA_CONCURRENT_APPEND.METADATA_CHANGE",
+            "DELTA_CONCURRENT_APPEND.PARTITIONED_TABLE_WITHOUT_MERGE_SOURCE",
+            "DELTA_CONCURRENT_APPEND.PREDICATES_NEED_REWRITE",
+            "DELTA_CONCURRENT_APPEND.PROTOCOL_CHANGE",
+            "DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES",
+            "DELTA_CONCURRENT_APPEND.WHOLE_TABLE_READ",
+            "DELTA_CONCURRENT_APPEND.WHOLE_TABLE_REPLACE",
+            "DELTA_CONCURRENT_APPEND.WITHOUT_HINT",
+            "DELTA_CONCURRENT_APPEND.WITH_PARTITION_HINT",
+            "DELTA_CONCURRENT_DELETE_READ",
+            "DELTA_CONCURRENT_DELETE_READ.ALLOTTED_TIME_EXCEEDED",
+            "DELTA_CONCURRENT_DELETE_READ.CHANGE_TYPE_COLUMN",
+            "DELTA_CONCURRENT_DELETE_READ.EMPTY_READ_PREDICATES",
+            "DELTA_CONCURRENT_DELETE_READ.METADATA_CHANGE",
+            "DELTA_CONCURRENT_DELETE_READ.PARTITIONED_TABLE_WITHOUT_MERGE_SOURCE",
+            "DELTA_CONCURRENT_DELETE_READ.PREDICATES_NEED_REWRITE",
+            "DELTA_CONCURRENT_DELETE_READ.PROTOCOL_CHANGE",
+            "DELTA_CONCURRENT_DELETE_READ.ROW_LEVEL_CHANGES",
+            "DELTA_CONCURRENT_DELETE_READ.WHOLE_TABLE_READ",
+            "DELTA_CONCURRENT_DELETE_READ.WHOLE_TABLE_REPLACE",
+            "DELTA_CONCURRENT_DELETE_READ.WITHOUT_HINT",
+            "DELTA_CONCURRENT_DELETE_READ.WITH_PARTITION_HINT",
+            "DELTA_CONCURRENT_DELETE_DELETE",
+            "DELTA_CONCURRENT_DELETE_DELETE.ALLOTTED_TIME_EXCEEDED",
+            "DELTA_CONCURRENT_DELETE_DELETE.CHANGE_TYPE_COLUMN",
+            "DELTA_CONCURRENT_DELETE_DELETE.EMPTY_READ_PREDICATES",
+            "DELTA_CONCURRENT_DELETE_DELETE.METADATA_CHANGE",
+            "DELTA_CONCURRENT_DELETE_DELETE.PARTITIONED_TABLE_WITHOUT_MERGE_SOURCE",
+            "DELTA_CONCURRENT_DELETE_DELETE.PREDICATES_NEED_REWRITE",
+            "DELTA_CONCURRENT_DELETE_DELETE.PROTOCOL_CHANGE",
+            "DELTA_CONCURRENT_DELETE_DELETE.ROW_LEVEL_CHANGES",
+            "DELTA_CONCURRENT_DELETE_DELETE.WHOLE_TABLE_READ",
+            "DELTA_CONCURRENT_DELETE_DELETE.WHOLE_TABLE_REPLACE",
+            "DELTA_CONCURRENT_DELETE_DELETE.WITHOUT_HINT",
+            "DELTA_CONCURRENT_DELETE_DELETE.WITH_PARTITION_HINT",
+        })
+
     def test_only_exact_conflict_conditions_count(self):
-        self.assertEqual(len(da.CONFLICTS), 39)  # 3 kinds, their 11 + 12 + 12 documented hints, 1 write conflict
-        self.assertLessEqual({"DELTA_CONCURRENT_WRITE", "DELTA_CONCURRENT_APPEND", "DELTA_CONCURRENT_APPEND.ROW_LEVEL_CHANGES",
-                              "DELTA_CONCURRENT_DELETE_READ.ROW_LEVEL_CHANGES", "DELTA_CONCURRENT_DELETE_DELETE.WHOLE_TABLE_READ",
-                              "DELTA_CONCURRENT_DELETE_READ.EMPTY_READ_PREDICATES"}, da.CONFLICTS)
-        self.assertFalse([name for name in da.CONFLICTS if "TRANSACTION" in name or "METADATA_CHANGED" in name])
         for condition in ("DELTA_CONCURRENT", "DELTA_CONCURRENT_APPEND_X", "DELTA_CONCURRENT_APPEND.OTHER",
                           "DELTA_CONCURRENT_APPEND.EMPTY_READ_PREDICATES", "DELTA_CONCURRENT_WRITE.WITHOUT_HINT",
                           "DELTA_CONCURRENT_TRANSACTION", "DELTA_METADATA_CHANGED",
@@ -399,6 +441,33 @@ class Conflicts(Case):
 
 class LostAnswers(Case):
     """Any other failure: the statement may or may not have taken effect. Never repeated."""
+
+    def test_broken_delta_import_preserves_unknown_writes(self):
+        original = __import__
+
+        def broken_import(name, *args, **kwargs):
+            if name == "delta":
+                raise AttributeError("incompatible PySpark")
+            return original(name, *args, **kwargs)
+
+        self.fault("before")
+        with self.subTest(write="storage"), mock.patch("builtins.__import__", broken_import):
+            with self.assertRaises(StorageError):
+                self.create()
+            self.assertEqual(self.storage.open_writes, 1)
+            self.assertEqual(len(self.storage.unresolved_writes()), 1)
+
+        for number in (1, 2, 3, 4, 9):
+            with self.subTest(write=number):
+                h = DeltaHarness(self, settled=False)
+                h.spark.plan = {number: "before"}
+                with mock.patch("builtins.__import__", broken_import), self.assertRaises(UnsettledWrite):
+                    h.publisher.publish(RUN_A)
+                owner = h.guard.inspect()["owner"]
+                if number == 1:  # acquisition itself
+                    self.assertIsNone(owner)
+                else:
+                    self.assertEqual(owner["holder"], f"publish:{A}")
 
     def test_storage_and_registry_writes_fail_once_and_leak_nothing(self):
         version = self.swap(b"1", None)
