@@ -160,7 +160,7 @@ To make the second exception rare, an unanswered question about a right is asked
 | "The publication tables cannot be read" | Setup script 19 is missing or access failed. Nothing was started |
 | `publication_unsettled` | The publisher guard is free, but the publication did not end cleanly: a write got no answer and was then seen to have landed, taking the guard itself got no answer, or the new snapshot is live and the registry is not finished. Repair the same job run: the publisher reads the state first and continues or refuses. If the repair is refused for another reason, the next night takes over once the end of this job run is proven |
 | The snapshot is `FAILED`, `EXPIRED` or `REVOKED` | It is never published again. Start the job with a new `label` |
-| "The snapshot was superseded" and nothing is live | The rights could not be read right after the activation. Restore the access. Then start the job with a new `label`, or restore the snapshot with an explicit rollback while it has not expired |
+| "The snapshot was superseded" and nothing is live | The rights could not be read right after the activation. **The message is the same as after a denial,** so read the reason in the publication registry first: it must say that the authorization could not be verified. Restore the access. Then, with Driver approval, start the job with a new `label`, or restore the snapshot with an explicit rollback while it has not expired |
 | `publication_not_live` | The snapshot expired before the night was closed, or something changed the pointer after the publication, for example a revocation. Check the publication registry before a repair |
 | "Health ... is not completely recorded" | The night is settled. The message names the parts that exist. Fix the access, then repair `close_execution` |
 | "Job run ... is not proven to have ended" | The message has the reason. If the job run still exists, repairing it is always the simplest way. If it is active or a statement runs, wait or cancel it. If the API failed, start again later. If the run is gone or its statements cannot be listed, collect the evidence yourself and record it as below |
@@ -169,7 +169,7 @@ To make the second exception rare, an unanswered question about a right is asked
 | "Was never opened" | The repair changed the date or label. Repair with the original values, or start a new job run |
 | "Awaits review" | Inspect the Bronze run, then record the review as below |
 | "Was not started by this pipeline" | Find the owner. Only its owner finishes or cancels it |
-| Publication is not authorized | Gold stays valid. **A right that is proven denied also withdraws every stored snapshot of the source.** Restore the right with a new permission version, then repair or start with a new `label` |
+| Publication is not authorized | Gold stays valid. **A right that is proven denied also withdraws every stored snapshot of the source.** Nobody repairs or starts before the right is granted again with a new permission version. Then, with Driver approval, repair or start with a new `label` |
 
 Reviews and termination statements are recorded with `ops_recover.py record`, see [operations.md](operations.md#4-the-steps). The tool checks first whether the statement is allowed. `Store.record_termination` itself cannot check the job run, so it is never called by hand.
 
