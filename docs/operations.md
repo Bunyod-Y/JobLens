@@ -1,8 +1,8 @@
 # Operating the nightly job
 
-Test environment only, synthetic data, no public output. **Until the Driver announces the
-activation, the schedule is paused. After that, a pause is an alarm.** Sections 1 to 5 are for the operator, who is the project owner. They need
-no knowledge of the code. Sections 6 and 7 are policy. The rest is reference.
+Test environment only, synthetic data, no public output. **The schedule is active. A
+pause that you do not know of is an alarm.** Sections 1 to 5 are for the operator, who is the project owner. They need no
+knowledge of the code. Sections 6 and 7 are policy. The rest is reference.
 
 * **Operator:** looks every morning, repairs and starts within the limits below.
 * **Driver:** approves everything that section 4 marks with *Driver*.
@@ -14,8 +14,7 @@ environment and never a reason to skip a check or an approval.
 
 **Not proven on Databricks yet:** `ops_recover.py` has only been tested offline. With this
 version, a repair of a job run, a start by the schedule, the success mail and the pause
-command have not been seen there either. The start at 05:30 and the success mail come with
-the next deployment. Durations of repairs and of `inspect` are estimates.
+command have not been seen there either. Durations of repairs and of `inspect` are estimates.
 
 ## 1. Every morning at 08:30, two minutes
 

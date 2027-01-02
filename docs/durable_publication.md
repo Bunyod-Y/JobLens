@@ -119,7 +119,7 @@ All eight points were checked by campaign `f14dc7bf6eda4362a33da93be524b424`, se
 7. A complete publication, a replacement, a rollback and a revocation from a real Gold run.
 8. A failed night leaves the previous snapshot live.
 
-The schedule stays paused until stage 8D is approved.
+The nightly schedule is active, still in the private test environment only.
 
 ## Limits
 

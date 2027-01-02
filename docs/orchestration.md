@@ -1,6 +1,6 @@
 # Nightly orchestration (Phases 8 and 9)
 
-**Status: validated on Databricks in the `test` environment** with commit `e3456e7`, including durable publication, health recording and the corrected takeover check, see [phase_9_closure.md](phase_9_closure.md). The job is deployed there and its schedule is paused. **This repository is ahead of the deployment:** the start at 05:30, the date without arithmetic and the mail after a successful night come with the next one. The version without durable publication is described in [phase_8_closure.md](phase_8_closure.md). The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
+**Status: validated on Databricks in the `test` environment** with commit `e3456e7`, including durable publication, health recording and the corrected takeover check, see [phase_9_closure.md](phase_9_closure.md). The job is deployed there and **its schedule is active, every night at 05:30 in Tashkent.** The start time, the date without arithmetic and the mail after a successful night came with stage 8D. A start without a date got the correct one on 2027-01-02. A start by the schedule is shown only by the first scheduled night. The version without durable publication is described in [phase_8_closure.md](phase_8_closure.md). The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
 
 One Lakeflow job builds one night: Bronze, Silver, Gold, then a durable publication into private test tables. The accepted services are called unchanged. This package adds what they do not have: one identity for a night, admission of one execution at a time, recovery of earlier nights, and durable page-plan evidence for Gold.
 
@@ -16,7 +16,7 @@ One Lakeflow job builds one night: Bronze, Silver, Gold, then a durable publicat
 | `data_platform/orchestration/run_task.py` | Entry point of every task |
 | `data_platform/setup/17_orchestration_test.sql` | Two tables with CHECK constraints. Applied |
 | `data_platform/setup/18_orchestration_test_seed.sql` | Synthetic source, budget and eight test permissions. Applied |
-| `databricks.yml`, `resources/nightly_snapshot.job.yml` | Bundle with one paused `test` target |
+| `databricks.yml`, `resources/nightly_snapshot.job.yml` | Bundle with one `test` target and the active nightly schedule |
 | `tests/orchestration_runtime/`, `docs/phase_8_runtime_manifest.md` | Probes for real Delta tables. Executed in Phase 8 |
 
 ## 2. Tasks

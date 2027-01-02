@@ -43,9 +43,9 @@ class Definition(unittest.TestCase):
                 self.assertEqual(needs, expected)
                 self.assertEqual(self.tasks[name].get("run_if"), "ALL_DONE" if name == order[-1] else None)
 
-    def test_schedule_is_paused_at_half_past_five_in_tashkent(self):
+    def test_schedule_is_active_at_half_past_five_in_tashkent(self):
         self.assertEqual(self.job["schedule"], {"quartz_cron_expression": "0 30 5 * * ?",
-                                                "timezone_id": "Asia/Tashkent", "pause_status": "PAUSED"})
+                                                "timezone_id": "Asia/Tashkent", "pause_status": "UNPAUSED"})
         self.assertFalse({"trigger", "triggers", "continuous"} & set(self.job))
 
     def test_runs_never_overlap_and_wait_in_the_queue(self):
@@ -108,7 +108,7 @@ class Definition(unittest.TestCase):
                 with self.assertRaises(ValueError):  # a day later it names an old night
                     context.require_current(execution, planned.astimezone(timezone.utc) + timedelta(hours=48))
 
-    def test_there_is_only_a_paused_test_target(self):
+    def test_there_is_only_a_test_target(self):
         self.assertEqual(self.bundle["targets"], {
             "test": {"default": True, "presets": {"trigger_pause_status": "PAUSED"}}})
 

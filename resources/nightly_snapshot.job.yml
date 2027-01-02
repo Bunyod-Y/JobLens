@@ -9,12 +9,12 @@ resources:
         project: joblens
         environment: test
 
-      # Keep PAUSED: enabling the schedule (stage 8D) needs its own Driver approval.
+      # Active since stage 8D. Every change of this line needs its own Driver approval.
       schedule:
         # 05:30 in Tashkent is 00:30 UTC of the same day, see logical_date below.
         quartz_cron_expression: "0 30 5 * * ?"
         timezone_id: Asia/Tashkent
-        pause_status: PAUSED
+        pause_status: UNPAUSED
 
       # One run at a time. A start during a run waits up to 48 hours instead of being lost.
       # A run that waited too long names an old date and is refused by open_execution.
