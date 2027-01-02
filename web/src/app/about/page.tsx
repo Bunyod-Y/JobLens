@@ -10,7 +10,7 @@ export default function About() {
       <p className="page-intro">JobLens is an open-source data engineering project by Bunyod Yoqubov. It helps people explore data roles by country and skill and find the original job postings.</p>
       <section className="prose-section">
         <h2>Current status</h2>
-        <p>This is a preview without job listings. The data pipeline runs only in a private test environment with invented data. None of that data is shown here.</p>
+        <p>This preview may display invented job listings exported by our private Databricks test pipeline. These are demonstrations, not real vacancies.</p>
       </section>
       <section className="prose-section">
         <h2>Planned coverage</h2>
@@ -18,7 +18,7 @@ export default function About() {
       </section>
       <section className="prose-section">
         <h2>Using JobLens</h2>
-        <p>Once listings are published, you can browse without an account and follow the original listing to apply. Share a search by copying its URL.</p>
+        <p>You can browse the demo without an account. Applications will be available once real listings are approved and published. Share a search by copying its URL.</p>
       </section>
       <section className="prose-section">
         <h2>Picture</h2>
