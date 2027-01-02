@@ -119,10 +119,12 @@ function JobCard({ job, snapshot, labels }: {
         {job.skill_ids.map((id) => <li key={id}>{labels.skill.get(id)}</li>)}
       </ul>}
       <footer className="job-card-footer">
-        <a className="source-link" href={source.site_url} rel="noreferrer">{source.label}</a>
-        <a className="text-link" href={job.source_url} rel="noreferrer" aria-label={`View original listing for ${job.title}`}>
-          View original listing <span aria-hidden="true">↗</span>
-        </a>
+        {job.source === "mock" ? <span className="source-link">Demo vacancy — no application</span> : <>
+          <a className="source-link" href={source.site_url} rel="noreferrer">{source.label}</a>
+          <a className="text-link" href={job.source_url} rel="noreferrer" aria-label={`View original listing for ${job.title}`}>
+            View original listing <span aria-hidden="true">↗</span>
+          </a>
+        </>}
       </footer>
     </article>
   );

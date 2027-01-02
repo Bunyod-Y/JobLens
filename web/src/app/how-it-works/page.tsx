@@ -21,7 +21,7 @@ export default function HowItWorks() {
         </div>
       </noscript>
       <div className="shell">
-        <p className="jl-disclosure">Bronze, Silver, Gold and the snapshot export run in a private test environment with invented data. Real listings and public snapshots are still planned.</p>
+        <p className="jl-disclosure">Bronze, Silver, Gold and the snapshot export run in a private test environment with invented data. Only synthetic demo snapshots may be shown on the public site. Real listings are still planned.</p>
         <section className="prose-section">
           <h2>When data is missing or out of date</h2>
           <p>JobLens checks snapshot versions, file checksums, and listing fields before showing results. The Jobs page displays when the data was published, warns when it is stale, and hides expired listings.</p>

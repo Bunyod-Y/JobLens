@@ -12,7 +12,7 @@ export default function Home() {
           <h1>Which data job<br /> fits your <em>skills?</em></h1>
           <p className="hero-description">Start with a role and country, then filter by skill.</p>
           <Suspense fallback={<HeroSearchForm state={emptySearch} />}><HeroSearch /></Suspense>
-          <p className="preview-note">Preview: no job listings are published yet.</p>
+          <p className="preview-note">Demo preview: sample listings only. No real vacancies are published.</p>
         </div>
       </section>
       <section className="shell home-architecture" aria-labelledby="architecture-title">

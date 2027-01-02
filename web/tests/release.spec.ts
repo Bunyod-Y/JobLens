@@ -44,9 +44,9 @@ test("no snapshot is committed to the public repository", () => {
   expect(execFileSync("git", ["ls-files", "public/data"], { encoding: "utf8" })).toBe("");
 });
 
-test("every page links to the privacy notice and the home page says that listings are missing", async ({ page }) => {
+test("every page links to the privacy notice and the home page identifies the demo", async ({ page }) => {
   await page.goto("/");
-  await expect(page.getByText("Preview: no job listings are published yet.")).toBeVisible();
+  await expect(page.getByText("Demo preview: sample listings only. No real vacancies are published.")).toBeVisible();
   for (const path of ["/", "/jobs", "/how-it-works", "/about"]) {
     await page.goto(path);
     await expect(page.getByRole("contentinfo").getByRole("link", { name: "Privacy" })).toHaveAttribute("href", "/privacy");
