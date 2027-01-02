@@ -91,3 +91,27 @@ test("no page sets cookies, stores data or contacts another host", async ({ page
   expect(foreign).toEqual([]);
   expect(await context.cookies()).toEqual([]);
 });
+
+for (const colorScheme of ["light", "dark"] as const) {
+  test(`an unknown address shows our own page in ${colorScheme} mode`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width: 320, height: 640 });
+    const response = await page.goto("/lander");
+    expect(response?.status()).toBe(404);
+    await expect(page.getByRole("heading", { level: 1, name: "Page not found" })).toBeVisible();
+    await expect(page).toHaveTitle("Page not found | JobLens");
+    await expect(page.locator('meta[name="robots"][content="noindex"]').first()).toBeAttached();
+    const colors = () => page.evaluate(() => {
+      const { backgroundColor, color } = getComputedStyle(document.body);
+      return [backgroundColor, color];
+    });
+    const errorPage = await colors();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+    await page.getByRole("link", { name: "See jobs" }).click();
+    await expect(page.getByRole("heading", { name: "No published listings yet" })).toBeVisible();
+    expect(errorPage).toEqual(await colors());
+    await page.goto("/lander");
+    await page.getByRole("link", { name: "Go to Home" }).click();
+    await expect(page.getByRole("heading", { name: "Which data job fits your skills?" })).toBeVisible();
+  });
+}
