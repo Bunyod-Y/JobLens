@@ -8,7 +8,7 @@ export type ComponentInfo = {
   id: string;
   name: string;
   icon: LucideIcon;
-  status: "Pending approval" | "Planned" | "In validation" | "Preview" | "Platform" | "Active";
+  status: "Pending approval" | "Planned" | "In private test" | "Preview" | "Platform" | "Active";
   description: string;
 };
 
@@ -38,24 +38,24 @@ export const sources: Source[] = [
 
 export const platform: ComponentInfo = {
   id: "engine", name: "Databricks", icon: Layers, status: "Platform",
-  description: "JobLens uses Databricks to keep original listings, clean them and trace each change. The planned analytics layer will summarize trends.",
+  description: "JobLens uses Databricks to keep original listings, clean them and trace each change. The analytics layer summarizes trends. So far it has processed invented data only.",
 };
 export const jobs: ComponentInfo = {
-  id: "jobs", name: "Lakeflow Jobs", icon: Workflow, status: "Planned",
-  description: "Lakeflow Jobs would schedule runs, coordinate their dependencies and retry failed tasks across the layers.",
+  id: "jobs", name: "Lakeflow Jobs", icon: Workflow, status: "In private test",
+  description: "Lakeflow Jobs runs the layers in order, can start them on a schedule and retries some failed tasks.",
 };
 export const stages: Stage[] = [
-  { id: "bronze", name: "Bronze", caption: "Raw data", icon: Braces, art: "records", status: "In validation",
+  { id: "bronze", name: "Bronze", caption: "Raw data", icon: Braces, art: "records", status: "In private test",
     examples: ['{"id":"A7"}', "Source · API", "Copy stored"],
     description: "Bronze stores each original JSON payload with its source ID and arrival time so a listing can be traced and replayed.",
     stream: { color: "#ff9a58", particleCount: 2, pixelsPerSecond: speed } },
-  { id: "silver", name: "Silver", caption: "Clean data", icon: ListChecks, art: "rows", status: "In validation",
+  { id: "silver", name: "Silver", caption: "Clean data", icon: ListChecks, art: "rows", status: "In private test",
     examples: ["SQL · Python", "2 rows → 1", "History v1 → v2"],
     description: "Silver checks and deduplicates rows, standardizes titles and extracts skills. It keeps dated versions of each listing (SCD Type 2).",
     stream: { color: "#d0e6ff", particleCount: 2, pixelsPerSecond: speed } },
-  { id: "gold", name: "Gold", caption: "Analytics", icon: ChartNoAxesCombined, art: "chart", status: "Planned",
+  { id: "gold", name: "Gold", caption: "Analytics", icon: ChartNoAxesCombined, art: "chart", status: "In private test",
     examples: ["SQL · 8 roles", "Python · 5 roles", "BI · 3 roles"],
-    description: "Gold would group clean listings by role, skill and location to show patterns in demand. These counts are illustrative.",
+    description: "Gold counts how often each skill appears in clean listings, for one role and country at a time. The counts shown here are illustrative.",
     stream: { color: "#ffd052", particleCount: 4, pixelsPerSecond: speed } },
 ];
 export const technologies: ComponentInfo[] = [
@@ -67,8 +67,8 @@ export const technologies: ComponentInfo[] = [
     description: "Unity Catalog manages metadata, access permissions and lineage so teams can govern and trace the data." },
 ];
 export const snapshot: ComponentInfo = {
-  id: "snapshot", name: "JSON snapshot", icon: FileJson, status: "Planned",
-  description: "An exporter would package approved fields and filter indexes as versioned JSON files, then check them before publication.",
+  id: "snapshot", name: "JSON snapshot", icon: FileJson, status: "In private test",
+  description: "An exporter packages approved fields and filter indexes as versioned JSON files and checks them. None has been published yet.",
 };
 export const dashboard: ComponentInfo = {
   id: "dashboard", name: "JobLens", icon: Search, status: "Preview",

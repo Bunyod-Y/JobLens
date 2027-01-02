@@ -9,7 +9,7 @@ The [JSON Schema](public-snapshot-v1.schema.json) is the export allowlist. The b
 | `/data/v/{snapshot_id}/jobs.json` | Public card fields. Each row has a unique numeric `row_id` and `posting_key` in `source:country:id` form. |
 | `/data/v/{snapshot_id}/facets.json` | Ordered options for role, country, work arrangement, and skills, each with a label and its ascending list of matching row IDs. |
 
-Place only approved exports under `web/public/data`. JSON at a public URL is readable in full. The publisher must validate files against the allowlist before placing them there. Keep credentials, raw source payloads, complete descriptions, salaries, and aggregate metrics out of this export.
+Serve only approved exports under `/data`. **Never commit a snapshot:** the repository is public, and a listing in its history cannot be withdrawn. JSON at a public URL is readable in full. The publisher must validate files against the allowlist before placing them there. Keep credentials, raw source payloads, complete descriptions, salaries, and aggregate metrics out of this export.
 
 ## Source policy
 
