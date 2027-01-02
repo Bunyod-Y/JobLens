@@ -43,6 +43,23 @@ def attempt_key(run_id: str, request_id: str, attempt_number: int) -> str:
     return json.dumps([run_id, request_id, attempt_number], separators=(",", ":"))
 
 
+def _evidence(row):
+    """Legacy consumption stays charged. Unattributed holds freeze this identity."""
+    if "attempt_states" not in row:
+        raise BudgetBlockedError("budget_schema_missing")
+    states = row["attempt_states"] or {}
+    held = 0
+    for value in states.values():
+        status, _, count = (value or "").partition(":")
+        if status not in ("reserved", "consumed", "released") or not count.isdecimal() or int(count) < 1:
+            raise BudgetBlockedError("budget_evidence_invalid")
+        if status == "reserved":
+            held += int(count)
+    if held != row["reserved_requests"]:
+        raise BudgetBlockedError("budget_unattributed_reservation")
+    return states
+
+
 def _transition(source_id, budget_identity, key, count, action):
     if not isinstance(key, str) or not key.strip() or not budget_identity:
         raise BudgetBlockedError("budget_identity_missing")
@@ -50,8 +67,6 @@ def _transition(source_id, budget_identity, key, count, action):
         raise BudgetBlockedError("invalid_request_count")
 
     rows = get_budget_rows(source_id, budget_identity)
-    if any("attempt_states" not in row for row in rows):
-        raise BudgetBlockedError("budget_schema_missing")
     ids = [row["budget_id"] for row in rows]
     if not ids:
         raise BudgetBlockedError("budget_unknown")
@@ -62,7 +77,7 @@ def _transition(source_id, budget_identity, key, count, action):
     held = f"reserved:{count}"
     state = f"{action}:{count}"
     for row in rows:
-        evidence = row["attempt_states"] or {}
+        evidence = _evidence(row)
         if reserving:
             if key in evidence:
                 raise BudgetBlockedError("duplicate_reservation")
@@ -118,7 +133,7 @@ def _transition(source_id, budget_identity, key, count, action):
                                      else "budget_write_unknown")
         evidence = get_budget_rows(source_id, budget_identity)
         if ([r["budget_id"] for r in evidence] != ids or
-                any((r["attempt_states"] or {}).get(key) != state for r in evidence)):
+                any(_evidence(r).get(key) != state for r in evidence)):
             raise BudgetBlockedError("budget_write_unknown")
     except BudgetBlockedError:
         raise
@@ -150,7 +165,7 @@ def reconcile_run(run_id: str, source_id: str, budget_identity: str) -> dict:
     for row in pending:
         key = attempt_key(run_id, row["request_id"], row["attempt_number"])
         windows = get_budget_rows(source_id, budget_identity)
-        states = {(w["attempt_states"] or {}).get(key) for w in windows}
+        states = {_evidence(w).get(key) for w in windows}
         if states == {"reserved:1"}:
             release(source_id, budget_identity, reservation_id=key)
             released += 1

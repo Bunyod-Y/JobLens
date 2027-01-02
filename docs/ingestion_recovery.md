@@ -75,8 +75,8 @@ Stop on missing or inconsistent evidence. Never infer ownership from totals.
 ### Runtime prerequisites
 
 Before deploying this code, drain old writers and reconcile legacy holds.
-Existing production and test budget tables each require an approved
-`ALTER TABLE ... ADD COLUMNS (attempt_states MAP<STRING, STRING>)`.
+Existing production and test budget tables each require the explicit
+[budget migration](budget_runtime.md) before switching writers.
 Fresh tables use setup 04. Verify MERGE metrics and concurrent writers on
 isolated Delta fixtures (including BR-19), F02 and F08 before enabling use.
 Conflicts fail closed and may reduce the number of successful callers.

@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 from data_platform.ingestion import ingestion_service as service, request_audit as audit
 from data_platform.ingestion import request_budget as budget
+from data_platform.setup.budget_migration import migrate
+from tests.runtime_campaign import budget as probe
 
 
 class BudgetTests(unittest.TestCase):
@@ -29,7 +31,7 @@ class BudgetTests(unittest.TestCase):
 
     def rows(self, *_):
         with self.lock:
-            return [dict(r) | {"attempt_states": json.loads(r["attempt_states"])}
+            return [dict(r) | {"attempt_states": json.loads(r["attempt_states"] or "null")}
                     for r in self.db.execute("SELECT * FROM budgets ORDER BY budget_id")]
 
     def merge(self, sql, args):
@@ -196,3 +198,83 @@ class BudgetTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 self.ingest(adapter)
         self.assertEqual(self.rows()[0]["consumed_requests"], 1)
+
+
+    def test_legacy_hold_never_adopted_or_refunded(self):
+        self.db.execute("UPDATE budgets SET reserved_requests=1, consumed_requests=1, attempt_states=NULL")
+        for action in (budget.reserve, budget.consume, budget.release):
+            with self.assertRaisesRegex(budget.BudgetBlockedError, "unattributed"):
+                action("s", "b", reservation_id="a")
+        with (patch.object(audit, "pending_attempts", return_value=[dict(request_id="p", attempt_number=1)]),
+              patch.object(audit, "skip_pending_attempts") as skip,
+              self.assertRaisesRegex(budget.BudgetBlockedError, "unattributed")):
+            budget.reconcile_run("run", "s", "b")
+        skip.assert_not_called()
+        self.spark.sql.assert_not_called()
+
+    def test_partial_legacy_evidence_freezes_identity(self):
+        budget.reserve("s", "b", reservation_id="owned")
+        self.db.execute("UPDATE budgets SET reserved_requests=2")
+        with self.assertRaisesRegex(budget.BudgetBlockedError, "unattributed"):
+            budget.release("s", "b", reservation_id="owned")
+        self.spark.sql.assert_called_once()
+
+    def test_campaign_mock_adapter_flow(self):
+        # Use the campaign's real fault boundaries, audit SQL and MockAdapter.
+        self.db.execute("UPDATE budgets SET source_id='mock', budget_identity='flow', request_limit=10")
+        self.db.execute("""CREATE TABLE attempts (run_id, request_id, source_id, request_sequence, attempt_number,
+            request_status, request_completed_at, http_status, records_received, duration_ms,
+            error_code, retry_after_seconds)""")
+        self.db.create_function("timestamp", 1, str)
+
+        def pending(**kw):
+            self.db.execute("""INSERT INTO attempts (run_id, request_id, source_id, request_sequence, attempt_number,
+                request_status) VALUES (:run_id,:request_id,:source_id,:request_sequence,:attempt_number,:request_status)""", kw)
+
+        def sql(statement):
+            result = Mock()
+            result.collect.return_value = list(self.db.execute(statement))
+            return result
+
+        session = Mock()
+        session.sql.side_effect = sql
+        for module in (audit, service):
+            self.enterContext(patch.object(module, "_spark", return_value=session))
+        self.enterContext(patch.object(service.md, "table", return_value="attempts"))
+        self.enterContext(patch.object(service.md, "record_query_attempt", side_effect=pending))
+        self.enterContext(patch.object(service.md, "get_pipeline_run",
+                                       return_value={"started_at": datetime(2026, 1, 1)}))
+        self.enterContext(patch.object(service, "check_mock_eligibility", return_value={"allowed": True}))
+        probe.flow(self.spark)
+
+
+class MigrationTests(unittest.TestCase):
+    def test_repeat_no_change_and_type_mismatch(self):
+        spark = Mock()
+        table = "joblens.test.metadata_api_request_budget"
+        fields = spark.table.return_value.schema.fields = []
+        field = Mock(nullable=True)
+        field.name = "attempt_states"
+        field.dataType.simpleString.return_value = "map<string,string>"
+        spark.sql.return_value.collect.side_effect = lambda: fields.append(field)
+        self.assertTrue(migrate(spark, table))
+        self.assertFalse(migrate(spark, table))
+        field.dataType.simpleString.return_value = "string"
+        with self.assertRaisesRegex(RuntimeError, "incompatible"):
+            migrate(spark, table)
+        spark.sql.assert_called_once_with(f"ALTER TABLE {table} ADD COLUMNS (attempt_states MAP<STRING, STRING>)")
+
+    def test_isolation_and_cleanup_after_failure(self):
+        spark = Mock()
+        with self.assertRaises(ValueError):
+            migrate(spark, "joblens.test.metadata_pipeline_runs")
+        spark.table.assert_not_called()
+        with patch.object(probe, "migrate", side_effect=RuntimeError("stop")), self.assertRaises(RuntimeError):
+            probe.campaign(spark)
+        statements = [call.args[0] for call in spark.sql.call_args_list]
+        self.assertEqual(len(statements), 5)
+        self.assertNotIn("attempt_states", statements[0])
+        for create, drop in zip(statements[:2], reversed(statements[-2:])):
+            target = create.split()[2]
+            self.assertRegex(target, r"^joblens\.test\.(budget|manifest)_probe_[a-f0-9]{32}$")
+            self.assertEqual(drop, f"DROP TABLE {target}")
