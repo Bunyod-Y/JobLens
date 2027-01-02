@@ -1,8 +1,13 @@
-"""Immutable mock build parameters. Dates are ISO UTC calendar boundaries."""
+"""Immutable build parameters. Dates are ISO UTC calendar boundaries."""
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 import re
 from uuid import UUID
+
+from data_platform.config import settings
+
+# Synthetic and real postings never meet: each environment builds only its own sources.
+SOURCES = {"test": ("mocksource", "mock", "test_publisher"), "production": ("adzuna",)}
 
 
 def snapshot_id(run_id):
@@ -39,8 +44,8 @@ class BuildSpec:
         sid = snapshot_id(run_id)
         if self.snapshot_id not in ("", sid):
             raise ValueError("Conflicting snapshot")
-        if self.source_id not in ("mocksource", "mock", "test_publisher"):
-            raise ValueError("Only isolated mock sources are allowed")
+        if self.source_id not in SOURCES[settings.ENVIRONMENT]:
+            raise ValueError("Only isolated mock sources are allowed in test, only real ones in production")
         if not re.fullmatch("[A-Z]{2}", self.country_code) or not re.fullmatch(
                 "[A-Za-z0-9][A-Za-z0-9_-]{0,63}", self.role_id) or self.role_id in ("silver", "gold"):
             raise ValueError("Invalid scope")

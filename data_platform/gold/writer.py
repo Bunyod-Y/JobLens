@@ -2,6 +2,7 @@
 from dataclasses import asdict
 from hashlib import sha256
 import json
+from data_platform.config import settings
 from data_platform.shared.permissions import epoch_micros
 from uuid import uuid4
 
@@ -45,7 +46,8 @@ def inventory(run_id, spec, context):
 
 def merge(spark, run_id, frame, target, condition, actions):
     isolated()
-    require(target.startswith("joblens.test."), "Outside test")
+    own = ("joblens.test.",) if settings.ENVIRONMENT == "test" else ("joblens.gold.", "joblens.metadata.")
+    require(target.startswith(own), "Outside test" if settings.ENVIRONMENT == "test" else "Outside production")
     view = "jl_gold_" + uuid4().hex
     frame.createOrReplaceTempView(view)
     try:

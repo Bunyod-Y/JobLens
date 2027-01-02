@@ -140,10 +140,10 @@ class _DeltaTable:
         from data_platform.shared import metadata_reader
         # The other safety switches are the publisher's gate: they stop a publication, never a
         # takedown. metadata_reader can hold its own copy of the settings.
-        if any(copy.ENVIRONMENT != "test" for copy in (settings, metadata_reader._settings)):
-            raise StorageError("the Delta publication tables are for the test environment only")
+        if settings.ENVIRONMENT != metadata_reader._settings.ENVIRONMENT:
+            raise StorageError("the copies of the settings name different environments")
         self._spark = spark
-        self._name = table("metadata", key)  # refuses anything outside joblens.test
+        self._name = table("metadata", key)  # refuses anything outside the environment
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         # Create-only inserts are only exclusive on a Serializable table.
         try:
@@ -223,7 +223,7 @@ class _DeltaTable:
 
 
 class DeltaSnapshotStorage(_DeltaTable, SnapshotStorage):
-    """Artifacts as table rows. Private test storage: a browser can read none of it.
+    """Artifacts as table rows. Private storage: a browser can read none of it.
 
     A deleted row stays in the table history until VACUUM removes it (7 days by default).
     """
@@ -233,7 +233,8 @@ class DeltaSnapshotStorage(_DeltaTable, SnapshotStorage):
 
     @property
     def capabilities(self):
-        return StorageCapabilities(visibility="test", conditional_create=True,
+        from data_platform.config.settings import ENVIRONMENT
+        return StorageCapabilities(visibility="test" if ENVIRONMENT == "test" else "private", conditional_create=True,
                                    conditional_replace=True, conditional_delete=True,
                                    strong_readback=True, settled_writes=False,
                                    cache_control=True, purge=False)

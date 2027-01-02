@@ -149,7 +149,8 @@ CREATE TABLE IF NOT EXISTS joblens.metadata.api_request_budget (
   approved_test_calls_remaining INT NOT NULL COMMENT 'Remaining explicitly approved live test calls. 0 = none authorized.',
   is_enabled BOOLEAN NOT NULL COMMENT 'Whether this budget row may authorize requests at all.',
   created_at TIMESTAMP NOT NULL COMMENT 'UTC row creation time.',
-  updated_at TIMESTAMP NOT NULL COMMENT 'UTC last modification time.'
+  updated_at TIMESTAMP NOT NULL COMMENT 'UTC last modification time.',
+  attempt_states MAP<STRING, STRING> COMMENT 'Run/request/attempt key to reserved, consumed or released state and count.'
 )
 COMMENT 'API request consumption control. Grain: one row per (source, budget_identity, budget_window). Unknown limits block requests (request_limit NULL). Every HTTP attempt, including retries, must consume a reservation. Shared-credential budgets account usage across projects by budget_identity; SkillSignal is NOT modified to participate.';
 

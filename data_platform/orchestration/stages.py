@@ -13,7 +13,7 @@ from typing import Callable
 
 from data_platform.gold.context import snapshot_id
 from . import state as st, termination as tm
-from .context import (DICTIONARY_VERSION, LOOKBACK_DAYS, PIPELINE, SNAPSHOT_TTL, STAGES,
+from .context import (PIPELINE, SCHEDULE_OFFSET, SNAPSHOT_TTL, STAGES,
                       ScopeNotConfigured, configured_scope, gold_dates, require_current, stage_run_id)
 from .synthetic import adapter as synthetic_adapter
 
@@ -44,6 +44,13 @@ class HealthNotRecorded(RuntimeError):
 
 
 # ----- services ----------------------------------------------------------------------
+
+def _adapter(scope, logical_date):
+    if scope.source_id != "adzuna":
+        return synthetic_adapter(scope, logical_date)
+    from data_platform.ingestion.adzuna import adapter
+    return adapter(_spark(), scope, logical_date, (datetime.now(timezone.utc) + SCHEDULE_OFFSET).date())
+
 
 def _run_ingestion(adapter, config, run_id, run_mode):
     from data_platform.ingestion.ingestion_service import run_ingestion
@@ -93,23 +100,28 @@ class _PatientAuthority:
 
 
 def _publish(run_id, clock=None, sleep=_sleep):
-    """Publish the snapshot into the private test tables through the publisher's test channel.
+    """Publish the snapshot into the private tables through the channel of this environment.
+
+    In production this is refused: no source is approved and the tables are not public storage.
 
     Repeating the call is safe: a live snapshot is confirmed, an interrupted publication
     continues from its record. While an earlier write may still land, the publisher keeps
     its guard, and this call is refused as busy. A failure carries ``settled``: True when
     every write of this call has a known outcome.
     """
-    from data_platform.publishing.authorization import SYNTHETIC_SOURCE_POLICY, Channel
+    from data_platform.config import settings
+    from data_platform.publishing.authorization import ADZUNA_SOURCE_POLICY, SYNTHETIC_SOURCE_POLICY, Channel
     from data_platform.publishing.delta_adapters import open_delta_control
     from data_platform.publishing.publisher import SnapshotPublisher
     from data_platform.publishing.spark_adapters import SparkGoldSnapshotSource, SparkPermissionAuthority
 
+    test = settings.ENVIRONMENT == "test"
     control = open_delta_control(_spark(), clock)
     publisher = SnapshotPublisher(
         gold=SparkGoldSnapshotSource(), authority=_PatientAuthority(SparkPermissionAuthority(), sleep),
         storage=control.storage, registry=control.registry, guard=control.guard,
-        source_policy=SYNTHETIC_SOURCE_POLICY, channel=Channel.TEST, clock=clock,
+        source_policy=SYNTHETIC_SOURCE_POLICY if test else ADZUNA_SOURCE_POLICY,
+        channel=Channel.TEST if test else Channel.PUBLIC, clock=clock,
         ttl=SNAPSHOT_TTL)
     try:
         result = publisher.publish(run_id)
@@ -239,7 +251,7 @@ class Services:
     published: Callable = _published
     health: Callable = _record_health
     termination: Callable = tm.verify
-    adapter: Callable = synthetic_adapter
+    adapter: Callable = _adapter
     clock: Callable = lambda: datetime.now(timezone.utc)
 
 
@@ -249,12 +261,12 @@ def _bronze_config(scope):
     return {"pipeline_name": "nightly_bronze", "source_id": scope.source_id,
             "country_code": scope.country_code, "role_id": scope.role_id,
             "role_alias": scope.role_alias, "page_size": scope.page_size,
-            "lookback_days": LOOKBACK_DAYS, "budget_identity": scope.budget_identity}
+            "lookback_days": scope.lookback_days, "budget_identity": scope.budget_identity}
 
 
 def _silver_config(scope):
     return {"pipeline_name": "nightly_silver", "source_id": scope.source_id,
-            "country_code": scope.country_code, "dictionary_version": DICTIONARY_VERSION}
+            "country_code": scope.country_code, "dictionary_version": scope.dictionary_version}
 
 
 def _require_ended(store, services, execution, job_run_id, what):
@@ -488,7 +500,7 @@ def ingest_bronze(store, services, execution):
 
     def plan(run_id=None):
         found = adapter.plan_pages(execution.scope.country_code, execution.scope.role_alias,
-                                   LOOKBACK_DAYS, execution.scope.page_size)
+                                   execution.scope.lookback_days, execution.scope.page_size)
         body = {"run_id": run_id, "pages": found.pages, "total": found.total_available}
         if not st.valid_plan(body):
             raise StageFailed("the source reported no usable page plan")

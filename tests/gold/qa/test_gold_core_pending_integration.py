@@ -326,7 +326,8 @@ class GoldCorePendingIntegrationTests(unittest.TestCase):
         ).withColumn("first_seen_at", F.col("last_seen_at")).withColumn(
             "transformation_version", F.lit(1)
         ).withColumn("business_hash", F.sha2("posting_key", 256))
-        obs_df = self.pop.selectExpr("'test_publisher' source_id", "posting_key", "timestamp('2026-06-02') observed_at")
+        obs_df = self.pop.selectExpr("'test_publisher' source_id", "posting_key", "timestamp('2026-06-02') observed_at",
+                                     "'b' run_id")
         stale_row = self.frame(
             [{"posting_key": "test_publisher:GB:101", "skill_id": "unlisted_v1_skill", "dictionary_version": 1}],
             "posting_key STRING, skill_id STRING, dictionary_version INT")

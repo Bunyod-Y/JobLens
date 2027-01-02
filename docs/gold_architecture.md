@@ -70,7 +70,7 @@ this entire plan. Omission yields UNKNOWN. Never infer a total from retrieved ro
 Only fully successful unique contiguous page numbers starting at 1, a matching
 Bronze checkpoint spanning the whole requested UTC period and exact totals qualify.
 Retries, offsets, gaps, unstable totals and mismatches are conservative failures.
-Hourly window boundaries matter. A seven-day lookback ending at 22:00 UTC does
+Hourly window boundaries matter. A seven-day lookback ending during a day, such as 00:30 UTC, does
 not cover seven complete calendar days ending at the preceding midnight.
 
 ## Input and permission boundary
@@ -170,6 +170,12 @@ replay before relying on the guard. No fallback to a process lock or scheduler
 flag is supported.
 
 ### Interrupted ownership
+
+**For the nightly job use `tools/ops_recover.py` and [operations.md](operations.md).** The
+tool demands the proof of step 2. After the release the same job run must be repaired:
+that continues the build with its original UUID. Never resume it by hand, because its
+guard would then look like the guard of the night. The steps below are for a build
+outside the nightly job.
 
 1. Stop admission of new writers. Record table ID, token, generation, run and
    permanent state. A timeout alone never authorizes takeover.

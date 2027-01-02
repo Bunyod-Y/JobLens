@@ -191,7 +191,7 @@ class EntryPoint(unittest.TestCase):
 
     def test_the_file_works_as_a_script_from_another_folder(self):
         import subprocess, sys, tempfile
-        arguments = [arg.replace(SCOPE, "adzuna:GB:data_engineer") for arg in self.ARGS]
+        arguments = [arg.replace(SCOPE, "other:GB:data_engineer") for arg in self.ARGS]
         with tempfile.TemporaryDirectory() as elsewhere:
             result = subprocess.run([sys.executable, "-B", str(ROOT / "data_platform" / "orchestration" / "run_task.py"),
                                      *arguments], cwd=elsewhere, capture_output=True, text=True)
@@ -203,9 +203,53 @@ class EntryPoint(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_task.main(["publish_public", *self.ARGS[1:]])
             with self.assertRaises(ValueError):
-                run_task.main([arg.replace(SCOPE, "adzuna:GB:data_engineer") for arg in self.ARGS])
+                run_task.main([arg.replace(SCOPE, "other:GB:data_engineer") for arg in self.ARGS])
             with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
                 run_task.main([*self.ARGS, "--allow-publication=true"])
+
+    def test_the_scope_decides_the_environment_once_per_process(self):
+        import os
+        with mock.patch.dict(os.environ), mock.patch.object(run_task, "session", side_effect=AssertionError):
+            with self.assertRaisesRegex(RuntimeError, "other environment"):  # this process runs in test
+                run_task.main([arg.replace(SCOPE, "adzuna:GB:data_engineer") for arg in self.ARGS])
+        import subprocess, sys
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from data_platform.orchestration import run_task; "
+                "run_task._enter_environment('adzuna:GB:data_engineer'); "
+                "from data_platform import monitoring; from data_platform.gold import inputs; "
+                "from data_platform.orchestration import context; inputs.isolated(); "
+                "scope = context.configured_scope('adzuna:GB:data_engineer'); "
+                "print(list(context.SCOPES), scope.lookback_days, scope.dictionary_version, "
+                "inputs.table('gold', 'job_explorer'), monitoring.VOLUME)")
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT)], capture_output=True, text=True)
+        self.assertEqual(result.stdout.strip(), "['adzuna:GB:data_engineer'] 30 2 joblens.gold.job_explorer "
+                         "/Volumes/joblens/metadata/operational_health", result.stderr[-600:])
+
+    def test_production_is_refused_by_the_publisher(self):
+        from data_platform.publishing.authorization import (
+            ADZUNA_SOURCE_POLICY, APPROVED_PUBLIC_SOURCES, Channel, environment_problems)
+        self.assertEqual(APPROVED_PUBLIC_SOURCES, frozenset())
+        production = SimpleNamespace(
+            validate_settings=lambda: None, ENVIRONMENT="production", ALLOW_EXTERNAL_CALLS=True,
+            ALLOW_PUBLICATION=True, ALLOW_PUBLIC_METRICS=False, APPROVED_TEST_CALLS_REMAINING=0)
+        tables = SimpleNamespace(visibility="private", conditional_create=True, conditional_replace=True,
+                                 conditional_delete=True, strong_readback=True, cache_control=False, purge=False)
+        problems = " ".join(environment_problems(production, Channel.PUBLIC, tables, ADZUNA_SOURCE_POLICY))
+        for reason in ("blocked by the public snapshot contract", "requires public storage", "approved public source"):
+            self.assertIn(reason, problems)
+
+    def test_the_production_control_tables_are_those_of_the_test(self):
+        import importlib.util
+        path = ROOT / "data_platform" / "setup" / "21_production_adzuna.py"
+        spec = importlib.util.spec_from_file_location("production_setup", path)
+        setup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(setup)
+        text = "\n".join(setup.statements())
+        self.assertNotIn("joblens.test", text)
+        self.assertNotIn("INSERT", text)
+        for name in ("gold_writer_guard", "pipeline_executions", "orchestration_guard", "publication_objects",
+                     "publication_registry", "publisher_guard", "operational_health", "source_requests"):
+            self.assertIn(f"CREATE TABLE IF NOT EXISTS joblens.metadata.{name}", text)
+        self.assertIn("CREATE VOLUME IF NOT EXISTS joblens.metadata.operational_health", text)
 
     def test_a_session_needs_isolation_and_gets_the_exact_time_zone(self):
         from pyspark.sql import SparkSession

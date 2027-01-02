@@ -80,6 +80,14 @@ test("filter, sort and pagination make zero network requests after the snapshot 
     "/data/current.json", "/data/v/test-v1/facets.json", "/data/v/test-v1/jobs.json", "/data/v/test-v1/manifest.json",
   ]);
   await expect(page.getByRole("link", { name: "View original listing for Fixture Engineer 1", exact: true })).toHaveAttribute("href", "https://publisher.example/listing/1?tracking=approved");
+  const labels = await page.locator("article .source-link").all();
+  expect(labels).toHaveLength(20);
+  for (const label of labels) {  // Adzuna requires a linked label of at least 116 x 23 pixels on every advert
+    await expect(label).toHaveAttribute("href", "https://publisher.example");
+    const box = await label.boundingBox();
+    expect(box!.width).toBeGreaterThanOrEqual(116);
+    expect(box!.height).toBeGreaterThanOrEqual(23);
+  }
   await expect(page.locator("body")).not.toContainText("FIXTURE_PRIVATE");
   page.on("request", (request) => duringInteraction.push(request.url()));
 

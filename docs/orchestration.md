@@ -1,6 +1,6 @@
 # Nightly orchestration (Phases 8 and 9)
 
-**Status: validated on Databricks in the `test` environment** with commit `e3456e7`, including durable publication, health recording and the corrected takeover check, see [phase_9_closure.md](phase_9_closure.md). The job is deployed there and its schedule is paused. The version without durable publication is described in [phase_8_closure.md](phase_8_closure.md). The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
+**Status: validated on Databricks in the `test` environment** with commit `e3456e7`, including durable publication, health recording and the corrected takeover check, see [phase_9_closure.md](phase_9_closure.md). The job is deployed there and **its schedule is active, every night at 05:30 in Tashkent.** The start time, the date without arithmetic and the mail after a successful night came with stage 8D. A start without a date got the correct one on 2027-01-02. A start by the schedule is shown only by the first scheduled night. The version without durable publication is described in [phase_8_closure.md](phase_8_closure.md). The workflow is test-only: synthetic source, `joblens.test` tables, no external calls and no public output.
 
 One Lakeflow job builds one night: Bronze, Silver, Gold, then a durable publication into private test tables. The accepted services are called unchanged. This package adds what they do not have: one identity for a night, admission of one execution at a time, recovery of earlier nights, and durable page-plan evidence for Gold.
 
@@ -16,7 +16,7 @@ One Lakeflow job builds one night: Bronze, Silver, Gold, then a durable publicat
 | `data_platform/orchestration/run_task.py` | Entry point of every task |
 | `data_platform/setup/17_orchestration_test.sql` | Two tables with CHECK constraints. Applied |
 | `data_platform/setup/18_orchestration_test_seed.sql` | Synthetic source, budget and eight test permissions. Applied |
-| `databricks.yml`, `resources/nightly_snapshot.job.yml` | Bundle with one paused `test` target |
+| `databricks.yml`, `resources/nightly_snapshot.job.yml` | Bundle with one `test` target and the active nightly schedule |
 | `tests/orchestration_runtime/`, `docs/phase_8_runtime_manifest.md` | Probes for real Delta tables. Executed in Phase 8 |
 
 ## 2. Tasks
@@ -47,7 +47,7 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 
 | Parameter | Default | Use |
 | --- | --- | --- |
-| `logical_date` | Trigger time plus 5 hours, as a date | The Tashkent date. 03:00 there is 22:00 UTC of the previous day |
+| `logical_date` | UTC date of the trigger time | The Tashkent date. The job starts at 05:30 there, 00:30 UTC of the same day, so both dates are equal. **A manual start always passes the date explicitly:** between 00:00 and 05:00 in Tashkent the default would name yesterday |
 | `scope` | `mock:GB:data_engineer` | The only configured scope |
 | `label` | `scheduled` | A different label is a different execution of the same date |
 | `generation` | `0` | Raise in a repair to replace a stage that ended without success |
@@ -58,7 +58,7 @@ open_execution -> ingest_bronze -> transform_silver -> build_gold -> rehearse_pu
 * `scope` must be configured. A scope that is retired (`RETIRED_SCOPES`) or was deleted cannot start, and its unfinished nights stop the pipeline. To settle them, configure the scope again, finish the night, then retire it.
 * One role per country: Gold treats a later Bronze run of another role in the same source and country as a competing write.
 
-**Gold inputs.** The cutoff is the exact start of the Bronze run. The period is the seven complete UTC days before it, which needs a Bronze lookback of 8 days: at 22:00 UTC a 7-day window leaves a gap. The page plan is recorded before the fetch and compared after it. It must have at least one page and a known total. The request manifest must then prove it: exactly one successful attempt for each of the pages 1 to N, of this source and scope, with nonnegative record counts that add up to the total. Otherwise the night stops before Silver, because Gold would end `FAILED`.
+**Gold inputs.** The cutoff is the exact start of the Bronze run. The period is the seven complete UTC days before it, which needs a Bronze lookback of 8 days: a 7-day window that ends during a day leaves a gap. The page plan is recorded before the fetch and compared after it. It must have at least one page and a known total. The request manifest must then prove it: exactly one successful attempt for each of the pages 1 to N, of this source and scope, with nonnegative record counts that add up to the total. Otherwise the night stops before Silver, because Gold would end `FAILED`.
 
 ## 4. Execution states
 
@@ -139,7 +139,12 @@ To make the second exception rare, an unanswered question about a right is asked
 
 ## 6. Operator runbook
 
-Start with the message of the first failed task. `metadata_pipeline_executions` holds the run IDs of the night.
+**The operator uses [operations.md](operations.md), not this table.** `tools/ops_recover.py inspect` finds the state and prints the step. The table explains what stands behind it.
+
+* A repair and a start always pass `scope`, `logical_date`, `label` and `generation` explicitly. Whether a repair keeps a date that came from the default is not known.
+* Nobody continues a night, a Gold build or a publication by hand, outside the job. A guard taken that way looks like the guard of the night.
+* No deployment between a failed night and its repair: a repair uses the current job settings.
+* **A right that was denied, revoked or could not be verified, or an unclear failure, overrides this table, the error code and every printed command.** Nobody repairs or starts before the Driver has approved it.
 
 | Situation | Action |
 | --- | --- |
@@ -148,15 +153,15 @@ Start with the message of the first failed task. `metadata_pipeline_executions` 
 | "Does not prove the page plan" | Usually Bronze crashed during a page request. Its data is kept, but Gold accepts only one clean request per page. Repair with a higher `generation` |
 | "No usable page plan" | The source reported no pages or no total. Nothing was started. Fix the source, then repair |
 | Gold failed and needs new Bronze data | Start the job with a new `label` |
-| Gold "succeeded but is not ready", "has lost readiness evidence" or "is not ready" | Repair once, in case a read failed. If it persists, a permission or a table changed since the build: start the job with a new `label` |
+| Gold "succeeded but is not ready", "has lost readiness evidence" or "is not ready" | Repair once, in case a read failed. Without Driver approval only if the first failed task shows the generic message "succeeded but is not ready". **The code `gold_not_ready` alone proves nothing:** the closing task checks Gold before the publication, so it can hide a publication that was not authorized. If it persists, a permission or a table changed since the build: with Driver approval, start the job with a new `label` |
 | Only `close_execution` failed, everything else is complete | Repair. The closing task checks again and completes the night |
-| "The Gold writer guard is held" | Follow *Interrupted ownership* in [gold_architecture.md](gold_architecture.md), then repair the same job run. Never reset the guard |
+| "The Gold writer guard is held" | Release it with `ops_recover.py`, with Driver approval. **Then the repair of the same job run is mandatory:** the unfinished Gold run would stop every later night. Never reset the guard |
 | "Gold run ... is unfinished" and the guard is free | Repair the job run that started it |
-| "The publisher guard is held" or `publication_ownership_unsettled` | The previous snapshot is still served. Follow section 7 of [snapshot_publisher.md](snapshot_publisher.md): prove that the job run and its statements ended, release exactly the recorded owner with Driver approval, then repair the same job run |
+| "The publisher guard is held" or `publication_ownership_unsettled` | **The guard does not say which snapshot is live.** The pointer may already name the new one. Before you say what is available, check the pointer, the status and a pending withdrawal in the registry, and the expiry. `inspect` prints the pointer, the published records and the expiry. Release the guard with `ops_recover.py`, with Driver approval. **If the tool then says `Do not repair`, repair nothing.** Otherwise repair the same job run, or wait: the next night takes over the data. **No separate `reconcile()`:** the repair and the next night do it themselves, and they ask again when a right cannot be read |
 | "The publication tables cannot be read" | Setup script 19 is missing or access failed. Nothing was started |
 | `publication_unsettled` | The publisher guard is free, but the publication did not end cleanly: a write got no answer and was then seen to have landed, taking the guard itself got no answer, or the new snapshot is live and the registry is not finished. Repair the same job run: the publisher reads the state first and continues or refuses. If the repair is refused for another reason, the next night takes over once the end of this job run is proven |
-| The snapshot is `FAILED`, `EXPIRED` or `REVOKED` | It is never published again. Start the job with a new `label` |
-| "The snapshot was superseded" and nothing is live | The rights could not be read right after the activation. Restore the access. Then start the job with a new `label`, or restore the snapshot with an explicit rollback while it has not expired |
+| The snapshot is `FAILED`, `EXPIRED` or `REVOKED` | It is never published again. Start the job with a new `label`. After `REVOKED` only with Driver approval, and only when the right is granted again |
+| "The snapshot was superseded" and nothing is live | The rights could not be read right after the activation. **The message is the same as after a denial,** so read the reason in the publication registry first: it must say that the authorization could not be verified. Restore the access. Then, with Driver approval, start the job with a new `label`, or restore the snapshot with an explicit rollback while it has not expired |
 | `publication_not_live` | The snapshot expired before the night was closed, or something changed the pointer after the publication, for example a revocation. Check the publication registry before a repair |
 | "Health ... is not completely recorded" | The night is settled. The message names the parts that exist. Fix the access, then repair `close_execution` |
 | "Job run ... is not proven to have ended" | The message has the reason. If the job run still exists, repairing it is always the simplest way. If it is active or a statement runs, wait or cancel it. If the API failed, start again later. If the run is gone or its statements cannot be listed, collect the evidence yourself and record it as below |
@@ -165,26 +170,13 @@ Start with the message of the first failed task. `metadata_pipeline_executions` 
 | "Was never opened" | The repair changed the date or label. Repair with the original values, or start a new job run |
 | "Awaits review" | Inspect the Bronze run, then record the review as below |
 | "Was not started by this pipeline" | Find the owner. Only its owner finishes or cancels it |
-| Publication is not authorized | Gold stays valid. **A right that is proven denied also withdraws every stored snapshot of the source.** Restore the right with a new permission version, then repair or start with a new `label` |
+| Publication is not authorized | Gold stays valid. **A right that is proven denied also withdraws every stored snapshot of the source.** Nobody repairs or starts before the right is granted again with a new permission version. Then, with Driver approval, repair or start with a new `label` |
 
-Recording an operator statement, in a notebook on the deployed files while no night is running:
-
-```python
-import sys
-sys.path.insert(0, repo_root)  # folder that contains data_platform
-from data_platform.orchestration.run_task import session
-from data_platform.orchestration.state import Store
-store = Store(session())
-store.record_review("<bronze run id>", "<what was checked and why it is safe>")
-store.record_termination(
-    "<job run id>", termination_record="<where the end of the run is recorded>",
-    statement_history="<where all its statements are shown as final>",
-    operator="<role>", approval="<Driver approval>", terminated=True, outstanding_statements=0)
-```
+Reviews and termination statements are recorded with `ops_recover.py record`, see [operations.md](operations.md#4-the-steps). The tool checks first whether the statement is allowed. `Store.record_termination` itself cannot check the job run, so it is never called by hand.
 
 ## 7. Deployment
 
-There is one deployment mechanism, a Databricks bundle with synced source files, and one target, `test`. There is deliberately no production target. `mode: development` is not used: it allows concurrent runs by default.
+There is one deployment mechanism, a Databricks bundle with synced source files, and the target `test`. A second target, `production`, holds the paused Adzuna job and was never deployed, see [adzuna.md](adzuna.md). `mode: development` is not used: it allows concurrent runs by default.
 
 **The bundle is the only deployment definition** (Driver decision, 2026-12-30). A Jobs API JSON definition was considered and not adopted. Both end in the same Jobs API, and the job itself would be identical. The reasons:
 
@@ -202,11 +194,17 @@ A wheel was rejected, because the publisher finds its contract schema by reposit
 
 **Queueing** is on with `max_concurrent_runs: 1`. A start during a run waits up to 48 hours instead of being lost. If it waited until its date is older than yesterday, `open_execution` refuses it.
 
+**The schedule is active only if `pause_status` in the job file says `UNPAUSED`.** The preset `trigger_pause_status` of the target fills an empty value and never replaces one that is set. A pause in the workspace lasts until the next deployment.
+
 The repository is public. The workspace comes from the CLI profile. Alert addresses belong in `.databricks/bundle/test/variable-overrides.json`, which is ignored by Git:
 
 ```json
 {"alert_emails": ["<address>"]}
 ```
+
+The list gets the mail of every failed and of every successful night. **Without this file the list is empty and nobody is told anything.** It exists only on the computer that deploys. Before each deployment, run `databricks bundle plan -t test -p <profile>`, which starts no compute. Go on only if it shows one changed job, no new and no deleted one.
+
+**The first deployment of a version with attempt-owned request budgets needs the [budget migration](budget_runtime.md) of the test table before it.** Otherwise Bronze refuses every night.
 
 Every deployment needs Driver approval, as does applying setup scripts. Deploy only from a clean checkout of the approved commit, because the recorded `code_commit` does not show local changes, and never while a run is active.
 
@@ -223,9 +221,9 @@ Stage 8B proved the version without durable publication, see [phase_8_closure.md
 
 ## 9. Known limits of the existing services
 
-* **Request budgets are never reset.** Usage only accumulates. The synthetic budget is large. A real source needs real budget windows first.
-* **A new dictionary version stops Gold** until every current Silver row is rebuilt, because Silver reclassifies only changed postings. The version is pinned to 1.
-* **Recovery of Bronze re-reads the source.** That is exact for synthetic postings. A real source needs durable response staging, and must record its page plan itself, because the orchestrator asks the adapter for it.
+* **The counters of `api_request_budget` are never reset.** Usage only accumulates, and the synthetic budget is large. The real source does not use these counters: it checks the limits against its own ledger of sent requests, see [adzuna.md](adzuna.md).
+* **A new dictionary version stops Gold** until every current Silver row is rebuilt, because Silver reclassifies only changed postings. The version is pinned to 1 for the synthetic scope and to 2 for Adzuna.
+* **Recovery of Bronze re-reads the source.** That is exact for synthetic postings. Adzuna therefore stores every answer first, and Bronze reads only the stored answers.
 * **A retry within the same job run cannot prove that its own earlier attempt left no statement running**, because the job run is still active then. Tasks do not retry after a timeout, and the services converge when a run is repeated, but a late statement of a killed attempt remains possible. Check the query history before repairing after a timeout or a cancellation.
 * Gold always records its run mode as `MANUAL`. The execution row has the label.
 * Gold readiness requires publication to be switched off. This still blocks production.

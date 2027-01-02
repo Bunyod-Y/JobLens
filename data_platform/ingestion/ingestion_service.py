@@ -2,8 +2,8 @@
 
 Runs the complete mock ingestion flow, metadata-driven and idempotent:
 
-  eligibility -> run lifecycle -> per request: [audit PENDING -> reserve -> fetch
-  -> validate -> consume -> audit outcome] -> change detection -> Bronze persist
+  eligibility -> run lifecycle -> per request: [reserve -> audit PENDING -> consume -> fetch
+  -> validate -> audit outcome] -> change detection -> Bronze persist
   -> helper update -> observations -> Bronze DQ -> coverage -> checkpoint ->
   finalize run.
 
@@ -80,7 +80,23 @@ def _inject(point: str, injection: dict, state: dict):
         raise IngestionInterrupt(point, state)
 
 
-def check_mock_eligibility(source_id: str) -> dict:
+class _AlreadyCounted:
+    """Budget of an adapter that replays stored answers: its requests were counted when sent."""
+    BudgetBlockedError = request_budget.BudgetBlockedError
+    attempt_key = staticmethod(request_budget.attempt_key)
+
+    @staticmethod
+    def reserve(*args, reservation_id=None):
+        return None
+
+    consume = release = budget_state = reserve
+
+    @staticmethod
+    def reconcile_run(run_id, *args):
+        return {"skipped": audit.skip_pending_attempts(run_id)}
+
+
+def check_mock_eligibility(source_id: str, needs_budget: bool = True) -> dict:
     """Separate, explicitly test-only eligibility for network-free adapters."""
     reasons = []
     try:
@@ -96,7 +112,7 @@ def check_mock_eligibility(source_id: str) -> dict:
             reasons.append(f"{permission_type}_not_granted:{decision['reason']}")
 
     try:
-        budget = evaluate_request_budget(source_id, needed=1)
+        budget = evaluate_request_budget(source_id, needed=1) if needs_budget else {"allowed": True}
         if not budget["allowed"]:
             reasons.append(f"budget_not_allowed:{budget['reason']}")
     except Exception:
@@ -125,6 +141,8 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
             "external adapters are not permitted in Phase 4; only network-free "
             "adapters (external=False) may run while ALLOW_EXTERNAL_CALLS=False")
     injection = failure_injection or {}
+    replays = adapter.replays_stored_answers is True  # anything else is charged
+    budget = _AlreadyCounted if replays else request_budget
     source_id = adapter.source_id
     country = config["country_code"]
     role_id = config["role_id"]
@@ -136,7 +154,7 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
         "country": country, "country_alias": country, "page_size": page_size,
         "lookback_days": lookback_days, "role_alias": config["role_alias"],
         "what": config["role_alias"], "content_type": "application/json",
-        "simulated": True})
+        "simulated": not replays})
 
     # ---- 1. Logical run identity (replay reuses it; scope conflict raises) ----
     run = rm.initialize_run(config["pipeline_name"], run_mode, source_id, country,
@@ -151,10 +169,11 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
     recovering = run["status"] == "RUNNING"
     if recovering:
         # A previous execution crashed mid-run: reconcile stale state first.
-        recovery = request_budget.reconcile_run(run_id, source_id, budget_identity)
+        recovery = budget.reconcile_run(run_id, source_id, budget_identity)
 
     # ---- 2. Eligibility ----
-    eligibility = check_mock_eligibility(source_id)
+    eligibility = (check_mock_eligibility(source_id, needs_budget=False) if replays
+                   else check_mock_eligibility(source_id))
     if not eligibility["allowed"]:
         reason = "+".join(eligibility["reasons"])[:120]
         if run["status"] == "CREATED":
@@ -180,7 +199,7 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
                                page=page, page_size=page_size, lookback_days=lookback_days)
                 for seq, page in enumerate(range(1, plan.pages + 1), start=1)]
 
-    # ---- 5. Execute requests (reserve -> audit PENDING -> fetch -> consume -> outcome) ----
+    # ---- 5. Execute requests (reserve -> audit PENDING -> consume -> fetch -> outcome) ----
     collected_eligible, collected_rejected = [], []
     order_cursor = 0
     requests_attempted = 0
@@ -215,9 +234,13 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
         attempt_number = _next_attempt_number(run_id, req.request_id)
         _inject("F01", injection, {"run_id": run_id, "request": req.request_id,
                                    "last_durable": "run_row_running"})
+        key = budget.attempt_key(run_id, req.request_id, attempt_number)
         try:
-            request_budget.reserve(source_id, budget_identity, 1)
-        except request_budget.BudgetBlockedError as exc:
+            budget.reserve(source_id, budget_identity, reservation_id=key)
+        except budget.BudgetBlockedError as exc:
+            if exc.reason not in ("budget_exhausted_or_raced_out", "budget_disabled",
+                                  "budget_limit_unknown", "budget_unknown"):
+                raise
             # Budget exhausted (or raced out) mid-run: record a BLOCKED pseudo-attempt
             # (no budget interaction), stop issuing requests, never advance coverage.
             all_succeeded = False
@@ -230,11 +253,12 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
                 req.request_id, run_id, source_id, req.request_sequence, attempt_number,
                 scope_id=scope_id, request_params=dict(params, page=req.page))
         except Exception:
-            request_budget.release(source_id, budget_identity, 1)  # rollback reservation
+            budget.release(source_id, budget_identity, reservation_id=key)  # rollback reservation
             raise
         _inject("F02", injection, {"run_id": run_id, "request": req.request_id,
                                    "last_durable": "reserved_and_pending_audit"})
 
+        budget.consume(source_id, budget_identity, reservation_id=key)
         started = _now()
         resp = adapter.fetch_page(req, country, config["role_alias"])
         valid, reason = adapter.validate_response(resp)
@@ -244,7 +268,6 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
             resp.success = False
             resp.error_code = resp.error_code or f"INVALID_RESPONSE:{reason}"
 
-        request_budget.consume(source_id, budget_identity, 1)
         _inject("F08", injection, {"run_id": run_id, "request": req.request_id,
                                    "last_durable": "consumed_pending_outcome"})
         audit.complete_attempt(
@@ -377,5 +400,5 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
         "conflicts": conflict_count, "bronze": bronze_result, "helper": helper_result,
         "observations": obs_result, "dq": dq, "checkpoint": checkpoint_result,
         "metrics": metrics, "rejected": len(collected_rejected),
-        "budget": request_budget.budget_state(source_id, budget_identity),
+        "budget": budget.budget_state(source_id, budget_identity),
     }

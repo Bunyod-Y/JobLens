@@ -8,7 +8,7 @@ from data_platform.gold.context import snapshot_id
 from data_platform.orchestration.context import SCOPES, STAGES, configured_scope
 from data_platform.orchestration.state import CRITICAL_BRONZE_FAILURE, UNFINISHED_RUNS
 from data_platform.orchestration.termination import canonical_job_run_id
-from . import (CRITICAL_HOURS, DURATION_MINUTES, EXPIRY_HOURS, FRESH_HOURS, LATEST,
+from . import (CHANNEL, CRITICAL_HOURS, DURATION_MINUTES, EXPIRY_HOURS, FRESH_HOURS, LATEST,
                STALE_HOURS, VERSION, VOLUME, expiry_status, iso, utc, worst)
 
 
@@ -20,19 +20,22 @@ def _inputs():
 
 _CODES = {
     "INTERRUPTED": """gold_ownership_unsettled publication_ownership_unsettled publication_unsettled
-                   UNSETTLED_WRITE""",
+                   UNSETTLED_WRITE budget_write_unknown""",
     "QUALITY": "critical_dq_failure GOLD_CRITICAL_DQ CONTRACT_VIOLATION",
     "PERMISSION": "HTTP_401_UNAUTHORIZED HTTP_403_FORBIDDEN",
     "SOURCE": """request_failure incomplete_coverage TIMEOUT INVALID_RESPONSE_STRUCTURE
                  HTTP_429_RATE_LIMITED HTTP_500_SERVER_ERROR""",
     "EVIDENCE": """GOLD_CAPTURE_BLOCKED gold_not_ready ARTIFACT_INTEGRITY LINEAGE_CONFLICT
-                   READBACK_MISMATCH REGISTRY_INCONSISTENT""",
+                   READBACK_MISMATCH REGISTRY_INCONSISTENT budget_evidence_invalid budget_evidence_missing
+                   budget_unattributed_reservation missing_reservation duplicate_reservation""",
     "PUBLICATION": """publication_not_rehearsed publication_not_live PUBLICATION_BLOCKED IMMUTABLE_CONFLICT PUBLICATION_ERROR
                       ROLLBACK_REFUSED PAYLOAD_BUDGET_EXCEEDED PUBLISHER_BUSY OWNERSHIP_LOST
                       POINTER_CONFLICT REGISTRY_CONFLICT ILLEGAL_TRANSITION STORAGE_ERROR
                       OBJECT_EXISTS OBJECT_NOT_FOUND PRECONDITION_FAILED UNSUPPORTED_CAPABILITY""",
     "OPERATOR": """budget_blocked_before_first_request budget_unknown budget_disabled
-                   budget_limit_unknown budget_exhausted_or_raced_out consume_without_reservation""",
+                   budget_limit_unknown budget_exhausted_or_raced_out consume_without_reservation
+                   budget_schema_missing budget_identity_missing duplicate_budget_window
+                   invalid_request_count budget_write_rejected""",
 }
 CODES = {code: group for group, codes in _CODES.items() for code in codes.split()}
 for _stage in STAGES:
@@ -179,7 +182,7 @@ class Evidence:
 
     def publications(self):
         return self.read("publication_registry", "status, snapshot_id, unix_micros(expires_at) AS expiry_us",
-                         "WHERE channel = 'test' AND status IN ('PUBLISHED','VALIDATING','VALIDATED')")
+                         f"WHERE channel = '{CHANNEL}' AND status IN ('PUBLISHED','VALIDATING','VALIDATED')")
 
 
 def _outcome(db):

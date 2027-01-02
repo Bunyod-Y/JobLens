@@ -2,6 +2,8 @@
 
 **Status 2026-12-31: accepted for test-only operation, started by hand.** This is not approval for unattended runs or public publication. The nightly schedule stays PAUSED until durable publication (stage 8C) is accepted.
 
+**Correction, 2027-01-01:** point 6 of *Required before the schedule is enabled* is wrong in one detail. Only `pause_status` in the job file decides. The preset of the `test` target never replaces a value that is set.
+
 This record describes Phase 8 only. Stage 8C and the requirements below are continued in [phase_9_closure.md](phase_9_closure.md).
 
 ## Accepted candidate

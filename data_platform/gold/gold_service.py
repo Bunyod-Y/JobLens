@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 from pyspark.sql import SparkSession, functions as F
 
+from data_platform.config import settings
 from data_platform.quality import gold_checks as dq
 from data_platform.shared import run_manager as rm
 from . import datasets as ds, inputs, ownership, writer
@@ -87,7 +88,7 @@ def _labels(frames, spec, context):
     return labels, skills.select("skill_id").distinct()
 
 
-def _population(frames, spec, context):
+def _population(frames, spec, context, complete=False):
     current = frames["job_postings"].where(
         (F.col("source") == spec.source_id) & (F.col("country_code") == spec.country_code))
     prefix = spec.source_id + ":" + spec.country_code + ":"
@@ -113,7 +114,13 @@ def _population(frames, spec, context):
             "Missing authoritative observation")
     require(not history.where(F.col("valid_from") > F.lit(spec.cutoff)).take(1),
             "History beyond cutoff")
-    return ds.eligible(current, spec), history, observed
+    listed = ds.eligible(current, spec)
+    if complete:
+        # A posting that a complete fetch did not return any more is closed or too old: it leaves
+        # the listings. An incomplete fetch proves nothing, so then nothing is removed.
+        listed = listed.join(observed.where(F.col("run_id") == spec.bronze_run_id).select("posting_key"),
+                             "posting_key", "left_semi")
+    return listed, history, observed
 
 
 def _materialize(spark, run_id, spec, context, frames):
@@ -129,7 +136,7 @@ def _materialize(spark, run_id, spec, context, frames):
     coverage = persist("source_coverage", ds.source_coverage(spark, spec, evidence))
     complete = coverage.first().coverage_complete
     labels, skill_ids = _labels(frames, spec, context)
-    population, history, observations = _population(frames, spec, context)
+    population, history, observations = _population(frames, spec, context, complete)
     skills = frames["job_skills"].where(
         F.col("dictionary_version") == spec.dictionary_version
     ).join(population.select("posting_key"), "posting_key")
@@ -165,7 +172,7 @@ def is_gold_ready(run_id):
         spec, context = writer.restore_inputs(spark, run_id)
         _verify_registry(spark, run_id, spec)
         return (run.run_id == run_id and run.snapshot_id == spec.snapshot_id
-                and run.environment == "test" and run.dictionary_version == spec.dictionary_version
+                and run.environment == settings.ENVIRONMENT and run.dictionary_version == spec.dictionary_version
                 and run.source_id == spec.source_id and run.country_code == spec.country_code
                 and run.role_id == "gold"
                 and run.transformation_version == 1 and run.completed_at is not None
@@ -245,7 +252,7 @@ def _execute(spark, run_id, spec, saved, existing):
         rm.initialize_run("gold_core", "MANUAL", spec.source_id, spec.country_code,
                           "gold", run_id=run_id)
     run = _run(spark, run_id)
-    require(run.environment == "test" and run.run_id == run_id and run.pipeline_name == "gold_core"
+    require(run.environment == settings.ENVIRONMENT and run.run_id == run_id and run.pipeline_name == "gold_core"
             and run.source_id == spec.source_id and run.country_code == spec.country_code
             and run.role_id == "gold", "Gold owner mismatch")
     result = {"run_id": run_id, "snapshot_id": sid, "recovery": bool(saved)}

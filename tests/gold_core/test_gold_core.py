@@ -251,7 +251,7 @@ class GoldSmoke(unittest.TestCase):
                 "posting_key", "role_id", "record_status", "last_seen_at valid_from", "1 version_number",
                 "true is_current", "cast(NULL as timestamp) valid_to", "business_hash"),
             "posting_observations": base.selectExpr(
-                "posting_key", "source source_id", "last_seen_at observed_at"),
+                "posting_key", "source source_id", "last_seen_at observed_at", "'b' run_id"),
             "job_skills": self.skills,
             "country_config": self.spark.sql(
                 "SELECT 'GB' country_code,'United Kingdom' country_name,'mocksource' source_id"),

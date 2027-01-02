@@ -37,7 +37,7 @@ from pathlib import Path
 
 from pyspark.sql import SparkSession
 from pyspark.sql.types import (
-    BooleanType, IntegerType, StringType, StructField, StructType, TimestampType,
+    BooleanType, IntegerType, MapType, StringType, StructField, StructType, TimestampType,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -229,8 +229,8 @@ def seed_source_permissions(target: str) -> dict:
         public = pt.startswith("PUBLIC_") or pt == "CDN_DISTRIBUTION"
         rows.append((
             f"adzuna#{pt}#v1", "adzuna", pt, "PENDING", SEED_TS, None, None,
-            public, "The Adzuna API" if public else None,
-            "https://www.adzuna.com/" if public else None,
+            public, "Adzuna" if public else None,
+            "https://www.adzuna.co.uk/" if public else None,
             None, 1, SEED_TS, SEED_TS,
         ))
     return _seed(rows, _source_permissions_schema(), target_table("source_permissions", target),
@@ -328,6 +328,7 @@ def _api_request_budget_schema():
         StructField("consumed_requests", IntegerType(), False), StructField("approved_test_calls_remaining", IntegerType(), False),
         StructField("is_enabled", BooleanType(), False), StructField("created_at", TimestampType(), False),
         StructField("updated_at", TimestampType(), False),
+        StructField("attempt_states", MapType(StringType(), StringType()), True),
     ])
 
 
@@ -341,7 +342,7 @@ def seed_api_request_budget(target: str) -> dict:
     cross-project accounting is a documented unresolved limitation (SkillSignal not modified).
     """
     row = ("adzuna#adzuna-shared-account#DAILY", "adzuna", "adzuna-shared-account",
-           "DAILY", None, None, None, 0, 0, 0, False, SEED_TS, SEED_TS)
+           "DAILY", None, None, None, 0, 0, 0, False, SEED_TS, SEED_TS, None)
     return _seed([row], _api_request_budget_schema(), target_table("api_request_budget", target),
                  ("source_id", "budget_identity", "budget_window"))
 

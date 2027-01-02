@@ -12,8 +12,8 @@ from data_platform.monitoring import LATEST, iso
 NOW = datetime(2026, 12, 31, tzinfo=timezone.utc)
 
 
-def run(age):
-    return Row(start_time=int((NOW - timedelta(hours=age)).timestamp() * 1000))
+def run(age, trigger='PERIODIC'):
+    return Row(trigger=trigger, start_time=int((NOW - timedelta(hours=age)).timestamp() * 1000))
 
 
 class Restricted:
@@ -29,7 +29,8 @@ class Forbidden(BaseException):
 class Jobs(Restricted):
     def __init__(self):
         self.matches = [Row(job_id=17)]
-        self.settings = Row(schedule=Row(pause_status="UNPAUSED"),
+        self.settings = Row(schedule=Row(pause_status="UNPAUSED", timezone_id="Asia/Tashkent",
+                                        quartz_cron_expression="0 0 4 * * ?"),
                             email_notifications=Row(on_failure=["private"]))
         self.last = [Row(state=Row(result_state="SUCCESS"))]
         self.latest = [run(1)]
@@ -43,7 +44,11 @@ class Jobs(Restricted):
         assert job_id == 17
         return Row(settings=self.settings)
 
-    def list_runs(self, *, job_id, limit=None, active_only=False, completed_only=False):
+    def list_runs(self, *, job_id, limit=None, active_only=False, completed_only=False, start_time_from=None):
+        assert limit is None or limit <= 25
+        if start_time_from is not None:
+            assert job_id == 17
+            return (item for item in self.latest if item.start_time >= start_time_from)
         assert job_id == 17
         return iter(self.active if active_only else self.last if completed_only else self.latest)
 
@@ -116,7 +121,7 @@ class Checker(unittest.TestCase):
         self.assertEqual(ops.alert_count(self.jobs.settings), 0)
 
     def test_late_or_missing_night(self):
-        self.jobs.latest = [run(26)]
+        self.jobs.latest = [run(1 + 1/60)]
         self.check("OK")
         self.jobs.latest = [run(27)]
         self.check("CRITICAL")
@@ -126,6 +131,42 @@ class Checker(unittest.TestCase):
         self.check("UNKNOWN")
         self.jobs.matches = [Row(job_id=1), Row(job_id=2)]
         self.check("UNKNOWN")
+
+    def test_planned_boundary_and_manual_runs(self):
+        schedule = self.jobs.settings.schedule
+        self.jobs.latest = [run(24, Row(value="PERIODIC"))]
+        for cron, expected in [("0 31 4", "OK"), ("0 1 5", "OK"), ("0 30 4", "CRITICAL"),
+                               ("1 30 4", "OK"), ("0 0 4", "CRITICAL")]:
+            schedule.quartz_cron_expression = cron + " * * ?"
+            self.check(expected)
+        for items in ([], [run(0, "ONE_TIME")], [run(24, "ONE_TIME")], [run(1.02)]):
+            self.jobs.latest = items
+            self.assertIn("scheduled start missing", self.check("CRITICAL"))
+        self.jobs.latest = [run(0, "ONE_TIME"), run(1)]
+        self.check("OK")
+        schedule.quartz_cron_expression = "0 20 4 * * ?"
+        self.check("CRITICAL")
+
+    def test_unreadable_and_paused(self):
+        schedule = self.jobs.settings.schedule
+        for cron in (None, "bad", "0 0 24 * * ?", "0 0 4,5 * * ?", "0 60 4 * * ?"):
+            schedule.quartz_cron_expression = cron
+            self.assertIn("schedule not understood", self.check("UNKNOWN"))
+        schedule.quartz_cron_expression = "0 0 4 * * ?"
+        schedule.timezone_id = "UTC"
+        self.check("UNKNOWN")
+        schedule.pause_status = "PAUSED"
+        self.check("OK", True)
+
+    def test_search_bound_and_outage(self):
+        self.jobs.latest = [run(0, "ONE_TIME")] * 100
+        self.check("CRITICAL")
+        self.jobs.latest += [run(0, None), run(1)]
+        self.assertIn("100 runs", self.check("UNKNOWN"))
+        self.jobs.latest.pop(100)
+        self.check("OK")
+        with patch.object(Jobs, "list_runs", side_effect=TimeoutError):
+            self.assertIn("Jobs unavailable", self.check("UNKNOWN"))
 
     def test_active_even_behind_queue_and_last_result(self):
         self.jobs.active = [run(1), run(6)]
@@ -176,6 +217,13 @@ class Checker(unittest.TestCase):
             self.check(level)
         self.files.snapshot["observed"] = dict(live=False)
         self.check("CRITICAL")
+
+    def test_an_expired_snapshot_shows_no_negative_hours(self):
+        for remaining, text in ((0, "snapshot expired 0.0h ago"), (-0.01, "snapshot expired 0.0h ago"),
+                                (-1.5, "snapshot expired 1.5h ago"), (7, "snapshot expires in 7.0h")):
+            with self.subTest(remaining=remaining):
+                self.files.snapshot["observed"]["expires_at"] = iso(NOW + timedelta(hours=remaining))
+                self.assertIn(text, self.check("CRITICAL" if remaining <= 0 else "OK"))
 
     def test_health_freshness_and_integrity(self):
         self.files.report["evaluated_at"] = iso(NOW - timedelta(hours=26))

@@ -1,5 +1,5 @@
 -- 02_create_schemas.sql
--- JobLens project schemas. Executed 2026-12-24 by bunyodyokubov3102@gmail.com.
+-- JobLens project schemas. Executed 2026-12-24 by the project owner.
 -- Idempotent: safe to rerun. System-generated schemas (default, information_schema) are preserved and not recreated here.
 
 CREATE SCHEMA IF NOT EXISTS joblens.bronze

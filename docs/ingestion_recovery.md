@@ -28,8 +28,8 @@ Recovery = re-running `run_ingestion` with the SAME `run_id` in `run_mode="RECOV
 (run_mode is excluded from the replay conflict scope by design):
 
 1. A RUNNING run is recognized as crashed; `request_budget.reconcile_run`
-   marks its PENDING manifest attempts SKIPPED and releases up to
-   `min(pending_attempts, reserved_requests)`.
+   releases only that attempt's confirmed uncharged hold before marking
+   PENDING manifest attempts SKIPPED.
 2. Completed SUCCESS attempts are NOT re-executed, re-reserved or re-charged;
    their records are RE-DERIVED from the deterministic adapter to rebuild the
    in-memory batch (see §4 for the honest limit of this stand-in).
@@ -50,30 +50,39 @@ Recovery = re-running `run_ingestion` with the SAME `run_id` in `run_mode="RECOV
    `hash_reconciliation.reconcile_run(run_id)` for keys persisted by that
    run. The helper cannot move backwards during recovery.
 
+<a id="known-limitation---two-writers-at-once"></a>
+
 ## 3. Budget reconciliation policy (fail-safe direction)
 
-* An outstanding reservation with a SKIPPED (never completed) attempt is
-  RELEASED - the request provably never executed.
-* An UNCERTAIN outcome (F08: consumed but the outcome row was lost) is NEVER
-  refunded: consumption stays consumed. Over-spending is the safer failure.
-* F08 therefore intentionally double-consumes on recovery (the crash consumed
-  once, the recovery re-executes and consumes again) - documented, tested,
-  accepted.
+Phase 9 found that another writer could move the counters in the expected
+direction even when our write lost. A crash after fetch could also lead to
+a refund. The following change requires migration and runtime verification.
 
-### Known limitation - shared budget accounts
+Each budget window stores `attempt_states`, keyed by the JSON array of
+run ID, request ID and attempt number. A single guarded Delta MERGE updates
+all windows and their counters together. A reserve requires an absent key.
+Only the matching hold and count can become consumed or released. Terminal
+keys prevent reuse. Dispatch requires the expected affected-row count and
+read-back of the exact state on every window, plus a confirmed PENDING row.
+No ambiguous write is retried automatically.
 
-Reservation, manifest row and fetch are three separate Delta transactions;
-there is no cross-table atomic commit. With ONE budget row shared by several
-runs, `reconcile_run` can release at most
-`min(pending_attempts_of_this_run, reserved_requests)` - it cannot attribute
-an outstanding reservation to ONE specific run without a ledger. Phase 4
-tests use ISOLATED per-execution budget identities, where the release is
-exact. Production will share Adzuna quota across runs.
+F02 recovery can release its own hold. Consumption precedes fetch, so a crash
+even immediately before sending can cost one allowance. A lost response or
+F08 never refunds that charge. A fresh attempt requires its own allowance.
+A hold left before the manifest was recorded requires manual reconciliation.
+Stop on missing or inconsistent evidence. Never infer ownership from totals.
 
-**Proposal (NOT implemented - requires approval before any table is created):**
-an append-only reservation ledger (`run_id, request_id, budget_id, reserved_at,
-released_at, consumed_at`) would give exact attribution and make release
-exact for shared accounts. No schema was created in Phase 4.
+### Runtime prerequisites
+
+Before deploying this code, drain old writers and reconcile legacy holds.
+Existing production and test budget tables each require the explicit
+[budget migration](budget_runtime.md) before switching writers.
+Fresh tables use setup 04. Verify MERGE metrics and concurrent writers on
+isolated Delta fixtures (including BR-19), F02 and F08 before enabling use.
+Conflicts fail closed and may reduce the number of successful callers.
+Keep window configuration fixed while requests are in flight. The map is
+for low volume. Retain keys throughout the replay period and establish a
+retention policy before sustained use. External adapters remain disabled.
 
 ## 4. Deterministic re-derivation is a test stand-in, not a guarantee
 
@@ -94,7 +103,8 @@ step per request and was not needed to demonstrate the recovery contracts.
   rows (append-only audit).
 * CAN need re-execution (new charge): the request whose outcome was uncertain
   at the crash point (F02, F08) - the effective-once state stays correct
-  because the replay is charged exactly once more, never twice silently.
+  because the replay is charged once more. The first request can stay uncounted,
+  see section 3.
 * A terminal run (SUCCESS/PARTIAL/FAILED/BLOCKED/CANCELLED) never generates new
   data or charges on re-execution (BR-02).
 

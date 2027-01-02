@@ -17,7 +17,8 @@ CANONICALIZATION SPECIFICATION (authoritative for every payload_hash value):
 5. Null values: an explicit null serializes as null. A MISSING field is absent
    from the canonical form - missing and explicit-null are DIFFERENT payloads and
    hash differently. No field is ever added or dropped by the platform (Phase 4
-   rule: do not exclude source fields arbitrarily).
+   rule: do not exclude source fields arbitrarily). The one documented exception is
+   _without_request_noise(): per-request values of Adzuna are not hashed.
 6. Booleans: JSON true/false (lowercase) - distinct from 1/0.
 7. Numbers: integers serialize as-is. Floats use Python's shortest round-trip
    repr (json module default). int 1 and float 1.0 therefore hash differently
@@ -52,9 +53,20 @@ def canonical_json(obj) -> str:
                       ensure_ascii=False, allow_nan=False)
 
 
+def _without_request_noise(obj):
+    """Adzuna issues a new ``adref`` and new link parameters with every answer. Hashing them would
+    turn every posting into a changed one every night. Only the hash ignores them: the stored
+    payload, and so the published link, stays exactly as received."""
+    link = obj.get("redirect_url") if type(obj) is dict else None
+    if not isinstance(link, str) or not link.startswith("https://www.adzuna.co.uk/"):
+        return obj
+    return {**{key: value for key, value in obj.items() if key != "adref"},
+            "redirect_url": link.partition("?")[0]}
+
+
 def payload_hash(obj) -> str:
     """SHA-256 hex digest over the canonical JSON form of the payload object."""
-    return hashlib.sha256(canonical_json(obj).encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical_json(_without_request_noise(obj)).encode("utf-8")).hexdigest()
 
 
 def original_json(obj) -> str:

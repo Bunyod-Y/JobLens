@@ -22,17 +22,19 @@ def require(ok, reason):
 
 
 def isolated():
+    """Every copy of the settings names one environment. In test every safety switch is off."""
     for cfg in (settings, md._settings, permissions._settings):
         cfg.validate_settings()
-        require(cfg.ENVIRONMENT == "test" and cfg.CATALOG_NAME == "joblens"
-                and not any((cfg.ALLOW_EXTERNAL_CALLS, cfg.ALLOW_PUBLICATION,
-                             cfg.ALLOW_PUBLIC_METRICS, cfg.APPROVED_TEST_CALLS_REMAINING)),
+        switches = (cfg.ALLOW_EXTERNAL_CALLS, cfg.ALLOW_PUBLICATION) if cfg.ENVIRONMENT == "test" else ()
+        require(cfg.ENVIRONMENT == settings.ENVIRONMENT and cfg.CATALOG_NAME == "joblens"
+                and not any((*switches, cfg.ALLOW_PUBLIC_METRICS, cfg.APPROVED_TEST_CALLS_REMAINING)),
                 "Mock Gold requires isolated test defaults")
 
 
 def table(layer, key):
     name = md.table(layer, key)
-    require(name == f"joblens.test.{layer}_{key}", "Cross-environment target")
+    expected = f"joblens.test.{layer}_{key}" if settings.ENVIRONMENT == "test" else f"joblens.{layer}.{key}"
+    require(name == expected, "Cross-environment target")
     return name
 
 
@@ -113,7 +115,7 @@ def upstream(frames, spec):
             "*", "unix_micros(dictionary_reference_time) as ref_us",
             "unix_micros(started_at) as start_us", "unix_micros(completed_at) as end_us"),
             "Missing or duplicate upstream run")
-        require(run.environment == "test" and run.status == "SUCCESS" and run.scope_id == scope
+        require(run.environment == settings.ENVIRONMENT and run.status == "SUCCESS" and run.scope_id == scope
                 and run.source_id == spec.source_id and run.country_code == spec.country_code
                 and run.end_us is not None and run.start_us <= run.end_us, "Upstream barrier failed")
         competing = runs.where((F.col("source_id") == spec.source_id)

@@ -125,8 +125,8 @@ failure_injection=None, run_mode="MANUAL")`:
 3. Mock eligibility (separate, test-only check): source configured + enabled,
    API_ACCESS + RAW_STORAGE GRANTED, budget healthy for one request. Blocked
    preflight -> BLOCKED run + one BLOCKED manifest row (evidence, BR-15/16/17).
-4. Per planned page: reserve budget -> PENDING manifest attempt -> fetch ->
-   validate -> consume -> manifest outcome. Mid-run exhaustion stops issuing
+4. Per planned page: reserve budget -> confirmed PENDING attempt -> consume ->
+   fetch -> validate -> manifest outcome. Mid-run exhaustion stops issuing
    requests and records a BLOCKED pseudo-attempt (BR-16).
 5. Change detection -> rejection evidence -> Bronze persist -> helper update -> observations
    (durable-state metrics) -> Bronze DQ (BR-DQ-01..08) -> coverage evaluation
@@ -138,15 +138,11 @@ first request -> FAILED; any request failure -> PARTIAL; incomplete coverage
 
 ## 7. Budget accounting
 
-`ingestion/request_budget.py` over the Phase 3 `api_request_budget` rows:
-reserve-before-call on EVERY active window row of the identity; guarded
-single-row optimistic UPDATEs (compare-and-swap on both counters) so racing
-reservations cannot overspend a limit (BR-19: 8 racers, limit 3, exactly 3
-commit). This holds for the stored counter. In a race a caller can still be told
-that it has a reservation although another writer won, see *Limitations* in
-[phase_9_closure.md](phase_9_closure.md). Consume moves reserved->consumed only with an outstanding reservation
-(BR-18); release rolls back pre-fetch aborts; `reconcile_run` restores a
-crashed run's state. See `docs/ingestion_recovery.md` for the honest limits.
+Each attempt owns its reservation across all budget windows. A guarded
+MERGE records the attempt state and counters together. The caller verifies
+the affected rows and the stored attempt state before proceeding. Recovery
+can release only an uncharged hold belonging to the pending attempt.
+See [budget reconciliation and migration](ingestion_recovery.md#3-budget-reconciliation-policy-fail-safe-direction).
 
 ## 8. Request manifest
 
