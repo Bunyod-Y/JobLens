@@ -57,6 +57,8 @@ class BaseAdapter(ABC):
     """Interface a JobLens source adapter implements."""
 
     external: bool = True          # override to False only for network-free adapters
+    # True when the requests were already sent, counted and stored before the pipeline started.
+    replays_stored_answers: bool = False
     source_id: str = ""
 
     @abstractmethod

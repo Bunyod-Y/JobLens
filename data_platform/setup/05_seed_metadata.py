@@ -229,8 +229,8 @@ def seed_source_permissions(target: str) -> dict:
         public = pt.startswith("PUBLIC_") or pt == "CDN_DISTRIBUTION"
         rows.append((
             f"adzuna#{pt}#v1", "adzuna", pt, "PENDING", SEED_TS, None, None,
-            public, "The Adzuna API" if public else None,
-            "https://www.adzuna.com/" if public else None,
+            public, "Adzuna" if public else None,
+            "https://www.adzuna.co.uk/" if public else None,
             None, 1, SEED_TS, SEED_TS,
         ))
     return _seed(rows, _source_permissions_schema(), target_table("source_permissions", target),

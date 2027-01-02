@@ -12,6 +12,18 @@ ORIGINS = {
     "mock": "example.invalid",
     "test_publisher": "publisher.example",
 }
+# Adzuna's own links, exactly as received. Their terms forbid changing them.
+ADZUNA_LINK = (r"^https://www\.adzuna\.co\.uk/jobs/(?:land/ad|details)/[0-9]+"
+               r"\?(?:utm_medium|utm_source|se|v)=[A-Za-z0-9_.~%=-]*"
+               r"(?:&(?:utm_medium|utm_source|se|v)=[A-Za-z0-9_.~%=-]*)*\z")
+
+
+def link_policy(source_id):
+    if source_id == "adzuna":
+        return ADZUNA_LINK
+    domain = ORIGINS[source_id].replace(".", r"\.")
+    # No userinfo, alternate ports, encoded keys, fragments or arbitrary parameters.
+    return rf"^https://{domain}/[A-Za-z0-9/_~.-]+(?:\?tracking=approved)?\z"
 
 
 def _optional(name):
@@ -56,10 +68,8 @@ def _skills(skills, spec):
 
 
 def job_explorer(population, skills, spec):
-    """Conservative synthetic link allowlist. Preserve authorized link bytes."""
-    domain = ORIGINS[spec.source_id].replace(".", r"\.")
-    # No userinfo, alternate ports, encoded keys, fragments or arbitrary parameters.
-    policy = rf"^https://{domain}/[A-Za-z0-9/_~.-]+(?:\?tracking=approved)?\z"
+    """Conservative link allowlist per source. Preserve authorized link bytes."""
+    policy = link_policy(spec.source_id)
     grouped = _skills(skills, spec).groupBy("posting_key").agg(
         F.sort_array(F.collect_set("skill_id")).alias("skill_ids"))
     cards = population.join(grouped, "posting_key", "left").select(

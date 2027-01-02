@@ -8,7 +8,7 @@ from data_platform.gold.context import snapshot_id
 from data_platform.orchestration.context import SCOPES, STAGES, configured_scope
 from data_platform.orchestration.state import CRITICAL_BRONZE_FAILURE, UNFINISHED_RUNS
 from data_platform.orchestration.termination import canonical_job_run_id
-from . import (CRITICAL_HOURS, DURATION_MINUTES, EXPIRY_HOURS, FRESH_HOURS, LATEST,
+from . import (CHANNEL, CRITICAL_HOURS, DURATION_MINUTES, EXPIRY_HOURS, FRESH_HOURS, LATEST,
                STALE_HOURS, VERSION, VOLUME, expiry_status, iso, utc, worst)
 
 
@@ -179,7 +179,7 @@ class Evidence:
 
     def publications(self):
         return self.read("publication_registry", "status, snapshot_id, unix_micros(expires_at) AS expiry_us",
-                         "WHERE channel = 'test' AND status IN ('PUBLISHED','VALIDATING','VALIDATED')")
+                         f"WHERE channel = '{CHANNEL}' AND status IN ('PUBLISHED','VALIDATING','VALIDATED')")
 
 
 def _outcome(db):

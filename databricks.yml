@@ -1,5 +1,6 @@
-# JobLens bundle. One target, test-only. There is deliberately no production target:
-# Gold and the publisher run only with ENVIRONMENT="test" and every safety switch off.
+# JobLens bundle. "test" is the synthetic nightly job. "production" is the Adzuna scope: prepared,
+# never deployed, and closed by the safety switches in settings.py, the source rights and the
+# request limits. See docs/adzuna.md. The scope decides the environment of a run.
 #
 # This repository is public. The workspace comes from the CLI profile and alert
 # addresses from .databricks/bundle/test/variable-overrides.json (not committed).
@@ -28,3 +29,22 @@ targets:
     default: true
     presets:
       trigger_pause_status: PAUSED
+  # The same job with another scope. Keep it PAUSED until the owner opens production.
+  production:
+    presets:
+      trigger_pause_status: PAUSED
+    resources:
+      jobs:
+        nightly_snapshot:
+          name: joblens-nightly-adzuna
+          description: Nightly Adzuna search for UK Data Engineer vacancies. Publishes nothing publicly.
+          tags:
+            environment: production
+          schedule:
+            # After the synthetic job and its quiet window. 01:40 UTC of the same day.
+            quartz_cron_expression: "0 40 6 * * ?"
+            timezone_id: Asia/Tashkent
+            pause_status: PAUSED
+          parameters:
+            - name: scope
+              default: "adzuna:GB:data_engineer"

@@ -47,6 +47,12 @@ SYNTHETIC_SOURCE_POLICY = {
                         ("https://example.invalid",)),
 }
 
+# What Adzuna's terms require on every advert. Having this entry approves nothing: see
+# APPROVED_PUBLIC_SOURCES, the rights above and the block in the snapshot contract.
+ADZUNA_SOURCE_POLICY = {
+    "adzuna": SourceEntry("adzuna", "Adzuna", "https://www.adzuna.co.uk/", ("https://www.adzuna.co.uk",)),
+}
+
 
 class Channel(str, Enum):
     TEST = "test"      # rehearsal: non-public storage, synthetic sources only

@@ -21,6 +21,7 @@ production tables. This is LOGICAL isolation enforced by application code —
 see docs/infrastructure_setup.md for what it does and does not guarantee.
 """
 
+import os
 import re
 
 # ---------------------------------------------------------------------------
@@ -29,15 +30,19 @@ import re
 
 PROJECT_NAME = "JobLens"
 CATALOG_NAME = "joblens"
-ENVIRONMENT = "test"  # "test" | "production"
+# "test" | "production". One process has one environment. The job entry point sets the variable
+# before anything else is imported; without it everything runs in test.
+ENVIRONMENT = os.environ.get("JOBLENS_ENVIRONMENT", "test")
 
 PROCESSING_TIMEZONE = "UTC"        # all persisted timestamps
 SCHEDULE_TIMEZONE = "Asia/Tashkent"  # wall-clock schedule reference only
 
 # Hard safety switches. These are the floor, not the ceiling: run-time
 # metadata may tighten them but never loosen them.
-ALLOW_EXTERNAL_CALLS = False
-ALLOW_PUBLICATION = False
+# In test both stay False for ever. Production gets its own values here when the project owner
+# releases them, so opening production never changes the synthetic job. Both are still closed.
+ALLOW_EXTERNAL_CALLS = {"production": False}.get(ENVIRONMENT, False)
+ALLOW_PUBLICATION = {"production": False}.get(ENVIRONMENT, False)
 ALLOW_PUBLIC_METRICS = False
 APPROVED_TEST_CALLS_REMAINING = 0
 
@@ -53,7 +58,7 @@ SCHEMAS = {
 ALLOWED_LAYERS = frozenset(SCHEMAS)  # valid logical layers for table resolution
 ALLOWED_ENVIRONMENTS = frozenset({"test", "production"})
 
-# Secret scope reserved for the source integration phase. NOT created yet.
+# Secret scope of the Adzuna account. The project owner creates it; code only reads it.
 PLANNED_SECRET_SCOPE = "joblens"
 PLANNED_SECRET_KEYS = ("adzuna_app_id", "adzuna_app_key")
 

@@ -168,7 +168,8 @@ input[type="checkbox"] { width: 17px; height: 17px; flex: 0 0 17px; accent-color
 .skill-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; list-style: none; }
 .skill-tags li { padding: 3px 8px; border-radius: 5px; background: var(--violet-soft); color: var(--violet-dark); font-size: 12px; }
 .job-card-footer { margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--line); font-size: 13px; }
-.source-link { color: var(--muted); text-decoration: underline; text-underline-offset: 3px; }
+/* Source label on every advert. Adzuna requires at least 116 x 23 pixels: keep the minimum size. */
+.source-link { display: inline-flex; align-items: center; justify-content: center; min-width: 120px; min-height: 28px; padding: 0 12px; border: 1px solid currentColor; border-radius: 6px; color: var(--ink, inherit); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
 .pagination { display: flex; align-items: center; justify-content: center; gap: 13px; margin-top: 17px; }
 
 /* Keep both landmarks below the form when the skyline can't frame it. */

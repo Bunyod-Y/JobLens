@@ -108,9 +108,18 @@ class Definition(unittest.TestCase):
                 with self.assertRaises(ValueError):  # a day later it names an old night
                     context.require_current(execution, planned.astimezone(timezone.utc) + timedelta(hours=48))
 
-    def test_there_is_only_a_test_target(self):
-        self.assertEqual(self.bundle["targets"], {
-            "test": {"default": True, "presets": {"trigger_pause_status": "PAUSED"}}})
+    def test_the_test_target_changes_nothing_and_production_stays_paused(self):
+        self.assertEqual(set(self.bundle["targets"]), {"test", "production"})
+        self.assertEqual(self.bundle["targets"]["test"],
+                         {"default": True, "presets": {"trigger_pause_status": "PAUSED"}})
+        production = self.bundle["targets"]["production"]
+        self.assertEqual(set(production), {"presets", "resources"})
+        self.assertEqual(set(production["resources"]["jobs"]), {"nightly_snapshot"})
+        job = production["resources"]["jobs"]["nightly_snapshot"]
+        self.assertEqual(set(job), {"name", "description", "tags", "schedule", "parameters"})
+        self.assertNotEqual(job["name"], self.job["name"])
+        self.assertEqual(job["schedule"]["pause_status"], "PAUSED")
+        self.assertEqual(job["parameters"], [{"name": "scope", "default": "adzuna:GB:data_engineer"}])
 
     def test_the_job_is_included(self):
         found = [path for pattern in self.bundle["include"] for path in ROOT.glob(pattern)]

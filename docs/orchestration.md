@@ -176,7 +176,7 @@ Reviews and termination statements are recorded with `ops_recover.py record`, se
 
 ## 7. Deployment
 
-There is one deployment mechanism, a Databricks bundle with synced source files, and one target, `test`. There is deliberately no production target. `mode: development` is not used: it allows concurrent runs by default.
+There is one deployment mechanism, a Databricks bundle with synced source files, and the target `test`. A second target, `production`, holds the paused Adzuna job and was never deployed, see [adzuna.md](adzuna.md). `mode: development` is not used: it allows concurrent runs by default.
 
 **The bundle is the only deployment definition** (Driver decision, 2026-12-30). A Jobs API JSON definition was considered and not adopted. Both end in the same Jobs API, and the job itself would be identical. The reasons:
 

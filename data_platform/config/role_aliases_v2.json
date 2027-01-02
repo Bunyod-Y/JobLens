@@ -1,0 +1,17 @@
+{
+  "dictionary_version": 2,
+  "notes": "Used only by the production scope of the real source. Titles of real postings are longer than the exact names of version 1, so version 2 looks for the role name inside the title, with word boundaries. 'Data Engineering' alone is left out on purpose: it also names managers, teams and courses.",
+  "roles": [
+    {
+      "role_id": "data_engineer",
+      "canonical_role_name": "Data Engineer",
+      "aliases": [
+        {"alias": "Data Engineer", "match_type": "CONTAINS", "matching_priority": 100, "is_search_term": true},
+        {"alias": "Data Engineers", "match_type": "CONTAINS", "matching_priority": 90, "is_search_term": false},
+        {"alias": "Data Platform Engineer", "match_type": "CONTAINS", "matching_priority": 80, "is_search_term": false},
+        {"alias": "Data Pipeline Engineer", "match_type": "CONTAINS", "matching_priority": 80, "is_search_term": false},
+        {"alias": "Data Warehouse Engineer", "match_type": "CONTAINS", "matching_priority": 80, "is_search_term": false}
+      ]
+    }
+  ]
+}

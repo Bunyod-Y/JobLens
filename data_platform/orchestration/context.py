@@ -10,6 +10,7 @@ import json
 import re
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from data_platform.config import settings
 from .termination import canonical_job_run_id
 
 PIPELINE = "nightly_snapshot"
@@ -50,6 +51,8 @@ class Scope:
     page_size: int
     budget_identity: str
     generator_version: int  # of synthetic.py: recovery must re-derive the same postings
+    lookback_days: int = LOOKBACK_DAYS
+    dictionary_version: int = DICTIONARY_VERSION
 
     @property
     def scope_id(self):
@@ -57,14 +60,18 @@ class Scope:
 
     def digest(self):
         """Everything a recovered run must find unchanged."""
-        body = dict(asdict(self), lookback_days=LOOKBACK_DAYS, dictionary_version=DICTIONARY_VERSION)
-        return sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+        return sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
 
 
 # One role per country: Gold treats a later Bronze run of another role in the same
 # source and country as a competing write. "mock" is not used by the test suites.
-SCOPES = {scope.scope_id: scope for scope in (
-    Scope("mock", "GB", "data_engineer", "Data Engineer", 20, "nightly", 1),)}
+# A process sees only the scopes of its own environment.
+SCOPES = {scope.scope_id: scope for scope in {
+    "test": (Scope("mock", "GB", "data_engineer", "Data Engineer", 20, "nightly", 1),),
+    # Dictionary version 2 also finds the role inside longer titles.
+    "production": (Scope("adzuna", "GB", "data_engineer", "Data Engineer", 50,
+                         "adzuna-shared-account", 1, lookback_days=30, dictionary_version=2),),
+}[settings.ENVIRONMENT]}
 # Scopes that ran before and were removed from SCOPES. Move a scope here instead of only
 # deleting it: its unfinished nights then stop the pipeline with a clear reason. To settle
 # them, configure the scope again, finish or repair the night, then retire it.
@@ -75,7 +82,7 @@ def configured_scope(scope_id):
     if scope_id in RETIRED_SCOPES:  # wins even if someone configures it again by mistake
         raise ScopeNotConfigured(f"scope {scope_id} is retired")
     if scope_id not in SCOPES:
-        raise ScopeNotConfigured("unknown scope: only the synthetic nightly scope is configured")
+        raise ScopeNotConfigured("unknown scope: not configured in this environment")
     return SCOPES[scope_id]
 
 

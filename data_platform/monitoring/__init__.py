@@ -1,8 +1,11 @@
 """Shared, compute-free operational health contract."""
 from datetime import datetime, timezone
 
+from data_platform.config.settings import ENVIRONMENT
+
 VERSION = 1
-VOLUME = "/Volumes/joblens/test/operational_health"
+VOLUME = f"/Volumes/joblens/{'test' if ENVIRONMENT == 'test' else 'metadata'}/operational_health"
+CHANNEL = "test" if ENVIRONMENT == "test" else "public"  # of publication records
 LATEST = VOLUME + "/latest.json"
 LEVELS = ("OK", "UNKNOWN", "WARN", "CRITICAL")
 STALE_HOURS = 6
