@@ -20,7 +20,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <footer className="site-footer">
           <div className="shell footer-inner">
             <span className="footer-name">JobLens</span>
-            <Link href="/about" prefetch={false}>About the project <span aria-hidden="true">↗</span></Link>
+            <div className="footer-links">
+              <Link href="/privacy" prefetch={false}>Privacy</Link>
+              <Link href="/about" prefetch={false}>About the project <span aria-hidden="true">↗</span></Link>
+            </div>
           </div>
         </footer>
       </body>

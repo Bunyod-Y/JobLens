@@ -1,6 +1,6 @@
 # How it works visualization
 
-The App Router page at `/how-it-works` describes the target architecture. All example IDs, counts and charts are fictional. Bronze and Silver are under validation. Permissions, live ingestion, scheduling, Gold analytics and publication are still pending. No data client, credentials, external assets or pipeline calls are involved.
+The App Router page at `/how-it-works` describes the target architecture. All example IDs, counts and charts are fictional. Bronze, Silver, Gold, the job and the snapshot export run in a private test environment with synthetic data. Permissions, real sources and public snapshots are still pending. No data client, credentials, external assets or pipeline calls are involved.
 
 ## Files and behavior
 

@@ -123,8 +123,8 @@ test("exposes status, keyboard details and mouse previews without external data"
   await expect(canvas).toHaveAttribute("data-playing", "true");
   await expect(canvas.getByText("Illustrative data")).toBeVisible();
   await expect(canvas.locator('[data-status="Active"]')).toHaveCount(0);
-  await expect(canvas.locator('[data-status="In validation"]')).toHaveCount(2);
-  for (const part of ["gold", "jobs", "snapshot", "feeds", "future"]) {
+  await expect(canvas.locator('[data-status="In private test"]')).toHaveCount(5);
+  for (const part of ["feeds", "future"]) {
     await expect(canvas.locator(`[data-part="${part}"]`)).toHaveAttribute("data-status", "Planned");
   }
   await canvas.getByRole("button", { name: "Pause animation" }).focus();
@@ -161,7 +161,7 @@ test("details leave the hovered platform control visible in a short window", asy
 test("phone tap opens and dismisses the explanation", async ({ browser }) => {
   const page = await browser.newPage({ hasTouch: true, viewport: { width: 375, height: 812 } });
   await page.goto(url);
-  await page.getByRole("button", { name: "Bronze, In validation" }).tap();
+  await page.getByRole("button", { name: "Bronze, In private test" }).tap();
   await expect(page.locator(".jl-details [aria-live]")).toBeInViewport();
   await expect(page.locator(".jl-details [aria-live]")).toContainText("source ID");
   await page.getByRole("button", { name: "Close details" }).tap();
@@ -263,7 +263,7 @@ test("the static architecture and publication boundaries survive without JavaScr
   await expect(page.locator("noscript h2")).toBeVisible();
   await expect(page.locator("noscript h2")).toHaveText("From source to search");
   await expect(page.locator("noscript p").first()).toContainText("validated JSON snapshot");
-  await expect(page.locator(".jl-disclosure")).toContainText("under validation");
+  await expect(page.locator(".jl-disclosure")).toContainText("invented data");
   await expect(page.locator(".jl-layer")).toHaveCount(3);
   await page.close();
 });

@@ -38,21 +38,13 @@ function Preview() {
   );
 }
 
-function EngineMark() {
-  return (
-    <svg viewBox="0 0 40 42" width="38" height="40" stroke="#ff5540" strokeWidth="3.2" strokeLinejoin="round" fill="none" aria-hidden="true">
-      <path d="M2 11L20 2L38 11L20 20Z M2 16V21L20 30L38 21V16 M2 26V31L20 40L38 31V26" />
-    </svg>
-  );
-}
-
 type Select = (part: ComponentInfo, className: string, children: ReactNode, style?: CSSProperties) => ReactNode;
 
 function Engine({ node }: { node: Select }) {
   return (
     <div className="jl-engine jl-cue" data-port="engine">
       {node(platform, "jl-platform", <>
-        <EngineMark /><span><strong>databricks</strong><small>Data Intelligence Engine</small></span>
+        <platform.icon size={34} strokeWidth={1.6} aria-hidden="true" /><span><strong>{platform.name}</strong><small>Data platform</small></span>
       </>)}
       {node(jobs, "jl-jobs", <>
         <jobs.icon size={17} />{jobs.name}<span>Orchestration</span>
