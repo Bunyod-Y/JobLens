@@ -2,8 +2,8 @@
 
 Runs the complete mock ingestion flow, metadata-driven and idempotent:
 
-  eligibility -> run lifecycle -> per request: [audit PENDING -> reserve -> fetch
-  -> validate -> consume -> audit outcome] -> change detection -> Bronze persist
+  eligibility -> run lifecycle -> per request: [reserve -> audit PENDING -> consume -> fetch
+  -> validate -> audit outcome] -> change detection -> Bronze persist
   -> helper update -> observations -> Bronze DQ -> coverage -> checkpoint ->
   finalize run.
 
@@ -83,9 +83,10 @@ def _inject(point: str, injection: dict, state: dict):
 class _AlreadyCounted:
     """Budget of an adapter that replays stored answers: its requests were counted when sent."""
     BudgetBlockedError = request_budget.BudgetBlockedError
+    attempt_key = staticmethod(request_budget.attempt_key)
 
     @staticmethod
-    def reserve(*args):
+    def reserve(*args, reservation_id=None):
         return None
 
     consume = release = budget_state = reserve
@@ -198,7 +199,7 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
                                page=page, page_size=page_size, lookback_days=lookback_days)
                 for seq, page in enumerate(range(1, plan.pages + 1), start=1)]
 
-    # ---- 5. Execute requests (reserve -> audit PENDING -> fetch -> consume -> outcome) ----
+    # ---- 5. Execute requests (reserve -> audit PENDING -> consume -> fetch -> outcome) ----
     collected_eligible, collected_rejected = [], []
     order_cursor = 0
     requests_attempted = 0
@@ -233,9 +234,13 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
         attempt_number = _next_attempt_number(run_id, req.request_id)
         _inject("F01", injection, {"run_id": run_id, "request": req.request_id,
                                    "last_durable": "run_row_running"})
+        key = budget.attempt_key(run_id, req.request_id, attempt_number)
         try:
-            budget.reserve(source_id, budget_identity, 1)
+            budget.reserve(source_id, budget_identity, reservation_id=key)
         except budget.BudgetBlockedError as exc:
+            if exc.reason not in ("budget_exhausted_or_raced_out", "budget_disabled",
+                                  "budget_limit_unknown", "budget_unknown"):
+                raise
             # Budget exhausted (or raced out) mid-run: record a BLOCKED pseudo-attempt
             # (no budget interaction), stop issuing requests, never advance coverage.
             all_succeeded = False
@@ -248,11 +253,12 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
                 req.request_id, run_id, source_id, req.request_sequence, attempt_number,
                 scope_id=scope_id, request_params=dict(params, page=req.page))
         except Exception:
-            budget.release(source_id, budget_identity, 1)  # rollback reservation
+            budget.release(source_id, budget_identity, reservation_id=key)  # rollback reservation
             raise
         _inject("F02", injection, {"run_id": run_id, "request": req.request_id,
                                    "last_durable": "reserved_and_pending_audit"})
 
+        budget.consume(source_id, budget_identity, reservation_id=key)
         started = _now()
         resp = adapter.fetch_page(req, country, config["role_alias"])
         valid, reason = adapter.validate_response(resp)
@@ -262,7 +268,6 @@ def run_ingestion(adapter, config: dict, run_id: str = None,
             resp.success = False
             resp.error_code = resp.error_code or f"INVALID_RESPONSE:{reason}"
 
-        budget.consume(source_id, budget_identity, 1)
         _inject("F08", injection, {"run_id": run_id, "request": req.request_id,
                                    "last_durable": "consumed_pending_outcome"})
         audit.complete_attempt(

@@ -10,6 +10,7 @@ closed by four independent locks, see "Opening production".
 | Search | Country `gb`, title contains "data engineer", last 30 days, 50 per page, newest first, at most 40 pages | `data_platform/ingestion/adzuna.py` |
 | Ledger | A row in `metadata.source_requests` is written before each request. A request with an unknown outcome counts as used | same |
 | Budget | Limits come from `metadata.api_request_budget` and are checked against the ledger over the last minute, day, 7 and 31 days. A missing or unknown limit blocks | same |
+| Counting | The stored answers are not charged again in Bronze. The attempt-owned counters in `ingestion/request_budget.py` stay the rule for every other source | `ingestion/ingestion_service.py` |
 | Faults | One repeat after a server fault. None after 401, 403 or 429, and no new search for one hour | same |
 | Completeness | Every page but the last is full and at most 2% of the reported postings are missing. An empty result is a fault | same |
 | Replay | Bronze, retries and recovery read the stored answers. They never contact Adzuna | `StoredAnswers` |

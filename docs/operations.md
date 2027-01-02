@@ -369,11 +369,12 @@ Every table that the nightly job writes, all in `joblens.test`:
 
 ## 7. Request budget
 
-The nightly job is the only writer of its budget. Two writers at once can count wrongly, see
-[Bronze recovery](ingestion_recovery.md#known-limitation---two-writers-at-once). So nobody
-starts the ingestion by hand while a night can run. Also with one writer, a crash at the wrong
-moment can leave one sent request uncounted. With synthetic data that has no effect. Both must
-be corrected before several ingestions run in parallel or a real source is connected.
+The nightly job is the only writer of its budget, and nobody starts the ingestion by hand while
+a night can run. The version deployed on 2027-01-02 can count wrongly with two writers or after a
+crash. With synthetic data that has no effect. The code after it charges each request before it is
+sent and ties it to its attempt, see [Bronze recovery](ingestion_recovery.md#3-budget-reconciliation-policy-fail-safe-direction).
+**Its first deployment needs the [budget migration](budget_runtime.md) first.** Without it every
+night stops in Bronze with `budget_schema_missing`.
 
 ## 8. Reference: status checker
 

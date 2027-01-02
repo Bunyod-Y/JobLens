@@ -237,8 +237,11 @@ class Accounting(unittest.TestCase):
     def test_replayed_answers_are_not_charged_a_second_time(self):
         from data_platform.ingestion import ingestion_service as service
         counted = service._AlreadyCounted
-        for action in (counted.reserve, counted.consume, counted.release, counted.budget_state):
-            self.assertIsNone(action("adzuna", "account", 1))
+        key = counted.attempt_key("run", "run-p1", 1)
+        self.assertEqual(key, service.request_budget.attempt_key("run", "run-p1", 1))
+        for action in (counted.reserve, counted.consume, counted.release):
+            self.assertIsNone(action("adzuna", "account", reservation_id=key))
+        self.assertIsNone(counted.budget_state("adzuna", "account"))
         with mock.patch.object(service.audit, "skip_pending_attempts", return_value=2) as skip:
             self.assertEqual(counted.reconcile_run("run", "adzuna", "account"), {"skipped": 2})
         skip.assert_called_once_with("run")
@@ -251,6 +254,39 @@ class Accounting(unittest.TestCase):
 
 
 class ThroughBronze(Case):
+    def test_every_other_source_is_charged_before_its_request(self):
+        """The same service, both kinds of adapter: only stored answers go without a charge."""
+        from data_platform.ingestion import ingestion_service as service
+        from data_platform.ingestion.mock_adapter import MockAdapter
+        order = []
+        budget = SimpleNamespace(
+            BudgetBlockedError=service.request_budget.BudgetBlockedError, attempt_key=lambda *parts: parts,
+            reserve=lambda *args, reservation_id: order.append(("reserve", reservation_id)),
+            consume=lambda *args, reservation_id: order.append(("consume", reservation_id)))
+
+        class Stop(Exception):
+            pass
+
+        class Adapter(MockAdapter):
+            def fetch_page(self, request, *args):
+                order.append(("fetch", request.page))
+                raise Stop
+        audit, runs = mock.Mock(), mock.Mock()
+        audit.sanitize_params.side_effect = service.audit.sanitize_params
+        audit.latest_attempt_status.return_value = None
+        audit.record_pending_attempt.side_effect = lambda *args, **kwargs: order.append(("pending", args[0]))
+        runs.initialize_run.return_value = {"run_id": "run-1", "status": "CREATED"}
+        with mock.patch.multiple(service, rm=runs, audit=audit, request_budget=budget,
+                                 _next_attempt_number=lambda *_: 1,
+                                 check_mock_eligibility=lambda _: {"allowed": True}), \
+             mock.patch.object(service.md, "get_pipeline_run", return_value={"started_at": NOW}), \
+             self.assertRaises(Stop):
+            service.run_ingestion(Adapter("mock", {"postings": [{"id": "1"}]}), dict(
+                pipeline_name="nightly_bronze", country_code="GB", role_id="data_engineer", page_size=20,
+                role_alias="Data Engineer", lookback_days=8, budget_identity="nightly"), run_id="run-1")
+        self.assertEqual([step for step, _ in order], ["reserve", "pending", "consume", "fetch"])
+        self.assertEqual(order[0][1], order[2][1])
+
     def test_stored_answers_run_through_the_real_ingestion_without_a_charge(self):
         from data_platform.ingestion import ingestion_service as service
         adapter = self.open(Spark(), Source())

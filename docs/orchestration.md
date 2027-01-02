@@ -204,6 +204,8 @@ The repository is public. The workspace comes from the CLI profile. Alert addres
 
 The list gets the mail of every failed and of every successful night. **Without this file the list is empty and nobody is told anything.** It exists only on the computer that deploys. Before each deployment, run `databricks bundle plan -t test -p <profile>`, which starts no compute. Go on only if it shows one changed job, no new and no deleted one.
 
+**The first deployment of a version with attempt-owned request budgets needs the [budget migration](budget_runtime.md) of the test table before it.** Otherwise Bronze refuses every night.
+
 Every deployment needs Driver approval, as does applying setup scripts. Deploy only from a clean checkout of the approved commit, because the recorded `code_commit` does not show local changes, and never while a run is active.
 
 ## 8. Runtime evidence
@@ -219,9 +221,9 @@ Stage 8B proved the version without durable publication, see [phase_8_closure.md
 
 ## 9. Known limits of the existing services
 
-* **Request budgets are never reset.** Usage only accumulates. The synthetic budget is large. A real source needs real budget windows first.
-* **A new dictionary version stops Gold** until every current Silver row is rebuilt, because Silver reclassifies only changed postings. The version is pinned to 1.
-* **Recovery of Bronze re-reads the source.** That is exact for synthetic postings. A real source needs durable response staging, and must record its page plan itself, because the orchestrator asks the adapter for it.
+* **The counters of `api_request_budget` are never reset.** Usage only accumulates, and the synthetic budget is large. The real source does not use these counters: it checks the limits against its own ledger of sent requests, see [adzuna.md](adzuna.md).
+* **A new dictionary version stops Gold** until every current Silver row is rebuilt, because Silver reclassifies only changed postings. The version is pinned to 1 for the synthetic scope and to 2 for Adzuna.
+* **Recovery of Bronze re-reads the source.** That is exact for synthetic postings. Adzuna therefore stores every answer first, and Bronze reads only the stored answers.
 * **A retry within the same job run cannot prove that its own earlier attempt left no statement running**, because the job run is still active then. Tasks do not retry after a timeout, and the services converge when a run is repeated, but a late statement of a killed attempt remains possible. Check the query history before repairing after a timeout or a cancellation.
 * Gold always records its run mode as `MANUAL`. The execution row has the label.
 * Gold readiness requires publication to be switched off. This still blocks production.

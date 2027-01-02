@@ -357,7 +357,7 @@ def meta_22():
         f"INSERT INTO {TEST('api_request_budget')} VALUES ("
         f"'adzuna#bad-identity#DAILY', 'adzuna', 'bad-identity', 'DAILY', "
         f"timestamp('{NOW_S}'), NULL, 10, -1, -5, 0, true, "
-        f"timestamp('{NOW_S}'), timestamp('{NOW_S}'))"))
+        f"timestamp('{NOW_S}'), timestamp('{NOW_S}'), NULL)"))
 
 
 def meta_23():

@@ -99,6 +99,9 @@ def record_pending_attempt(request_id: str, run_id: str, source_id: str,
         retry_of_request_id=retry_of_request_id,
         request_params=sanitize_params(request_params),
         request_started_at=started_at)
+    row = attempt_status(request_id, attempt_number, run_id)
+    if row is None or row["request_status"] != "PENDING" or row["source_id"] != source_id:
+        raise AuditWriteError("pending attempt not confirmed")
 
 
 def attempt_status(request_id: str, attempt_number: int, run_id: str):
