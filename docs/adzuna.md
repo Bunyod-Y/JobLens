@@ -34,14 +34,18 @@ Each step needs the project owner's approval. Until all are done, no request is 
 
 1. Rights: get Adzuna's answer on storage and history and on the public JSON files. Without
    `HISTORICAL_RETENTION` the search does not start. Without `PUBLIC_JSON_REDISTRIBUTION` nothing is published.
-2. Limits: read them in the Adzuna account. Never guess them. The account is shared with another project of the owner.
+2. Plan and limits: the account page shows them, the API answers do not. A new account has only 25 test
+   calls in total, about one night. A full search needs about 20 requests, so about
+   600 a month. The owner chooses a plan that allows this. The account is shared with another project of the owner.
 3. Secrets: the owner creates the scope `joblens` with the keys `adzuna_app_id` and `adzuna_app_key`.
 4. Tables: `data_platform/setup/21_production_adzuna.py` prints the statements; `--apply` runs them.
-5. Configuration, for every window the account shows (`PER_MINUTE`, `DAILY`, `WEEKLY`, `MONTHLY`):
+5. Configuration: one row for every window the plan shows (`PER_MINUTE`, `DAILY`, `WEEKLY`, `MONTHLY`). The
+   `DAILY` row is always needed. If the plan has only a monthly limit, set it to our own cap of 60, which
+   leaves room for two repeated searches, and insert the plan's limit as a `MONTHLY` row:
 
    ```sql
    UPDATE joblens.metadata.api_request_budget
-   SET request_limit = <limit from the account>, is_enabled = true, updated_at = current_timestamp()
+   SET request_limit = <limit of the plan, or our own cap>, is_enabled = true, updated_at = current_timestamp()
    WHERE source_id = 'adzuna' AND budget_window = 'DAILY';
    UPDATE joblens.metadata.source_config SET is_enabled = true, updated_at = current_timestamp()
    WHERE source_id = 'adzuna';
