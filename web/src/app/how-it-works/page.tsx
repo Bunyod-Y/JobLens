@@ -3,7 +3,11 @@ import Link from "next/link";
 import { Workflow } from "@/components/how-it-works/workflow";
 import "@/components/how-it-works/workflow.css";
 
-export const metadata: Metadata = { title: "How It Works" };
+export const metadata: Metadata = {
+  title: "How It Works",
+  description: "Discover how JobLens plans to turn approved job listings into searchable, validated snapshots using Databricks and the Medallion architecture.",
+  alternates: { canonical: "/how-it-works" },
+};
 
 export default function HowItWorks() {
   return (

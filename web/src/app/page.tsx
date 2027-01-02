@@ -1,8 +1,14 @@
+import type { Metadata } from "next";
 import { ArrowRight, Database, Layers, Search } from "lucide-react";
 import Link from "next/link";
 import { Suspense } from "react";
 import { HeroSearch, HeroSearchForm } from "@/components/hero-search";
 import { emptySearch } from "@/lib/search";
+
+export const metadata: Metadata = {
+  alternates: { canonical: "/" },
+  verification: { google: "ohMqqoDhM8rC8_LpaSO0SLok_pZILFfqT-td7KR0Zn0" },
+};
 
 export default function Home() {
   return (

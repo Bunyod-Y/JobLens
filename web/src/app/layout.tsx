@@ -7,8 +7,17 @@ import "@fontsource-variable/manrope";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: { default: "JobLens | Find data jobs", template: "%s | JobLens" },
-  description: "Explore data jobs by role, country, and skills, then visit the original listing.",
+  metadataBase: new URL("https://joblens.online"),
+  title: { default: "JobLens | Data Engineering Jobs in the UK & Europe", template: "%s | JobLens" },
+  description: "JobLens is a data-career discovery platform in development, starting with Data Engineer roles in the United Kingdom and planned European coverage.",
+  openGraph: {
+    type: "website",
+    siteName: "JobLens",
+    locale: "en_GB",
+    title: "JobLens | Data Engineering Jobs in the UK & Europe",
+    description: "Explore the JobLens data-career platform preview and our planned UK and European coverage.",
+  },
+  twitter: { card: "summary" },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
