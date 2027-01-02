@@ -1,7 +1,11 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
-export const metadata: Metadata = { title: "About" };
+export const metadata: Metadata = {
+  title: "About",
+  description: "Learn about JobLens, its open-source data engineering architecture, and planned UK and European job coverage.",
+  alternates: { canonical: "/about" },
+};
 
 export default function About() {
   return (

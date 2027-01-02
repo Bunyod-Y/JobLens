@@ -3,6 +3,7 @@ import { contactHref, site } from "@/lib/site";
 
 export const metadata: Metadata = {
   title: "Privacy",
+  alternates: { canonical: "/privacy" },
   description: "Which data JobLens and its host process when you visit, and how to contact the operator.",
 };
 
