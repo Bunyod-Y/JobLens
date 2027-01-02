@@ -380,14 +380,14 @@ def br17():
 
 def br18():
     ident = IDS["replay"]
-    request_budget.reserve(fixtures.MOCK_SOURCE, ident, 2)
+    request_budget.reserve(fixtures.MOCK_SOURCE, ident, 2, reservation_id="br18")
     c, res = budget_counters(fixtures.MOCK_SOURCE, ident)
     ok_res = (c, res) == (0, 2)
-    request_budget.release(fixtures.MOCK_SOURCE, ident, 2)
+    request_budget.release(fixtures.MOCK_SOURCE, ident, 2, reservation_id="br18")
     c, res = budget_counters(fixtures.MOCK_SOURCE, ident)
     ok_rel = (c, res) == (0, 0)
     try:
-        request_budget.consume(fixtures.MOCK_SOURCE, ident, 1)
+        request_budget.consume(fixtures.MOCK_SOURCE, ident, 1, reservation_id="br18")
         ok_consume = False
     except request_budget.BudgetBlockedError:
         ok_consume = True
@@ -399,9 +399,9 @@ def br18():
 def br19():
     ident = IDS["conc"]
 
-    def try_reserve(_):
+    def try_reserve(index):
         try:
-            request_budget.reserve(fixtures.MOCK_SOURCE, ident, 1)
+            request_budget.reserve(fixtures.MOCK_SOURCE, ident, 1, reservation_id=f"br19-{index}")
             return 1
         except request_budget.BudgetBlockedError:
             return 0
@@ -411,8 +411,9 @@ def br19():
     succeeded = sum(outcomes)
     c, res = budget_counters(fixtures.MOCK_SOURCE, ident)
     overspend = succeeded > 3 or res != succeeded
-    if res:
-        request_budget.release(fixtures.MOCK_SOURCE, ident, res)  # keep source healthy
+    for index, won in enumerate(outcomes):
+        if won:
+            request_budget.release(fixtures.MOCK_SOURCE, ident, reservation_id=f"br19-{index}")
     ok = (not overspend) and succeeded == 3
     record("BR-19", "PASS" if ok else "FAIL",
            "8 racing reservations, limit 3: exactly 3 succeed, zero overspend",
