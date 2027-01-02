@@ -36,6 +36,10 @@ test("contact accepts a mail address or an HTTPS page only", () => {
   for (const value of ["javascript:alert(1)", "http://example.org", "a b@example.org", ""]) expect(contactHref(value)).toBeUndefined();
 });
 
+test("the owner's facts are recorded; only the contact stays outside Git", () => {
+  expect(releaseProblems({ ...site, contact: "" }, false)).toEqual(["SITE_CONTACT is not a mail address or HTTPS page"]);
+});
+
 test("no snapshot is committed to the public repository", () => {
   expect(execFileSync("git", ["ls-files", "public/data"], { encoding: "utf8" })).toBe("");
 });

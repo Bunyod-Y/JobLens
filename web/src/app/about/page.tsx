@@ -20,6 +20,10 @@ export default function About() {
         <h2>Using JobLens</h2>
         <p>Once listings are published, you can browse without an account and follow the original listing to apply. Share a search by copying its URL.</p>
       </section>
+      <section className="prose-section">
+        <h2>Picture</h2>
+        <p>The drawing of London on the home page was made with ChatGPT.</p>
+      </section>
       <div className="button-group">
         <Link className="button button-primary" href="/how-it-works">How it works <span aria-hidden="true">→</span></Link>
         <a className="button button-secondary" href="https://github.com/Bunyod-Y">Bunyod on GitHub <span aria-hidden="true">↗</span></a>

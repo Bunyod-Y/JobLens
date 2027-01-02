@@ -2,11 +2,11 @@
 export const site = {
   operator: "Bunyod Yoqubov",
   /** Country the operator is based in, shown in the privacy notice. */
-  country: "",
+  country: "Uzbekistan",
   /** Mail address or HTTPS page for private messages. Set on the host, never commit it. */
   contact: (process.env.SITE_CONTACT ?? "").trim(),
   /** Who made public/london.webp and under which terms it is used. */
-  heroImageOrigin: "",
+  heroImageOrigin: "Made with ChatGPT for JobLens, see docs/licensing.md",
   privacyUpdated: "2027-01-02",
 };
 

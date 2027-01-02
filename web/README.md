@@ -27,8 +27,8 @@ The production branch on Vercel is `main`, the root directory is `web`. A produc
 
 | What | Where |
 | --- | --- |
-| Country of the operator | `country` in `src/lib/site.ts` |
-| Origin and terms of `public/london.webp` | `heroImageOrigin` in `src/lib/site.ts` |
+| Country of the operator (set) | `country` in `src/lib/site.ts` |
+| Origin and terms of `public/london.webp` (set) | `heroImageOrigin` in `src/lib/site.ts` |
 | Private contact, a mail address or HTTPS page | Environment variable `SITE_CONTACT` on Vercel, Production only. Never commit it |
 | No snapshot | `public/data` must not exist |
 | System environment variables | "Enable access to System Environment Variables" must stay on in the Vercel project. Without it the check cannot run |
